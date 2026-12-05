@@ -52,7 +52,8 @@ flowchart TB
     SEC --> K8S
     MSP --> PURGE
     OAUTH --> PURGE
-    AD --> MSP
+    AD -.->|"Tier-0 path exposure"| MSP
+    CLM -.->|"ACME TLS rotation"| K8S
     SCAN --> K8S
     RT --> RAG
 ```

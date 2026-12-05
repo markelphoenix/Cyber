@@ -800,3 +800,127 @@ class TestValidationAndCamelExtensions:
             )
             assert proc.returncode == 2, f"Expected rc=2 for {bad_argv}"
             assert "error:" in proc.stderr
+
+    def test_validation_secondary_flags_rounding_neg_zero_and_overflow(self) -> None:
+        # Standalone secondary --val-* flags activate and validate the validation section
+        p_hosts = subprocess.run(
+            [sys.executable, self.script, "--val-hosts", "2", "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_hosts.returncode == 0, p_hosts.stderr
+        assert "Plane 6 autonomous validation cost model" in p_hosts.stdout
+        assert "`2` Firecracker KVM hosts" in p_hosts.stdout
+
+        p_one = subprocess.run(
+            [sys.executable, self.script, "--val-hosts", "1", "--val-campaigns-per-month", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_one.returncode == 0, p_one.stderr
+        assert "`1` Firecracker KVM host " in p_one.stdout
+        assert "`1` campaign/mo" in p_one.stdout
+
+        for bad_secondary in (
+            ["--val-hosts", "-5"],
+            ["--val-host-monthly-usd", "nan"],
+            ["--val-host-monthly-usd", "-100"],
+            ["--val-campaigns-per-month", "-1"],
+            ["--val-input-tokens", "-5"],
+            ["--val-output-tokens", "-5"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, self.script, *bad_secondary],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 2, f"Expected rc=2 for {bad_secondary}"
+            assert "error:" in proc.stderr
+
+        # Markdown and CSV must agree on ROUND_HALF_UP (350.125 -> 350.13, not banker's 350.12)
+        p_md = subprocess.run(
+            [sys.executable, self.script, "--val-host-monthly-usd", "350.125", "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_csv = subprocess.run(
+            [sys.executable, self.script, "--val-host-monthly-usd", "350.125", "--format", "csv"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_md.returncode == 0 and "$350.13" in p_md.stdout
+        csv_rows = list(csv.DictReader(io.StringIO(p_csv.stdout)))
+        assert csv_rows[0]["host_monthly_usd"] == "350.13"
+        assert csv_rows[0]["total_monthly_usd"] == "350.13"
+
+        # Negative zero must normalize to +0.0 / 0.00 across Python API, CSV, and JSON
+        nz_rows = calc.calculate_validation_tco(
+            host_monthly_usd=-0.0, campaigns_per_month=-0.0, ptaas_annual_usd=-0.0
+        )
+        assert math.copysign(1.0, nz_rows[0].host_monthly_usd) == 1.0
+        assert math.copysign(1.0, nz_rows[1].llm_monthly_usd) == 1.0
+        assert math.copysign(1.0, nz_rows[-1].ptaas_monthly_usd) == 1.0
+        p_nz = subprocess.run(
+            [
+                sys.executable,
+                self.script,
+                "--validation",
+                "--val-host-monthly-usd",
+                "-0.0",
+                "--val-campaigns-per-month",
+                "-0.0",
+                "--val-ptaas-annual-usd",
+                "-0.0",
+                "--format",
+                "csv",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_nz.returncode == 0 and "-0.00" not in p_nz.stdout
+
+        # Direct Python API must raise ValueError on float overflow instead of returning inf
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(hosts=2, host_monthly_usd=1e308)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(campaigns_per_month=1e308, input_tokens_per_campaign=10_000_000)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(years=3, ptaas_annual_usd=1e308)
+        with pytest.raises(ValueError):
+            calc.calculate_llm_monthly_cost(calc.LLM_MODELS[0], 1e307, 300.0, camel_calls_per_alert=100.0)
+
+    def test_explicit_camel_one_and_high_precision_scalar(self) -> None:
+        # Explicit --camel-calls-per-alert 1 selects LLM section and keeps consistent JSON/CSV schema
+        p_md = subprocess.run(
+            [sys.executable, self.script, "--camel-calls-per-alert", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_md.returncode == 0, p_md.stderr
+        assert "Tier-B SOC LLM triage monthly costs" in p_md.stdout
+        assert "CaMeL multiplier: `1x`" in p_md.stdout
+        assert "$206.15/mo" in p_md.stdout
+
+        p_json = subprocess.run(
+            [sys.executable, self.script, "--llm", "--camel-calls-per-alert", "1", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert json.loads(p_json.stdout)["llm_triage"]["camel_calls_per_alert"] == 1.0
+
+        p_csv = subprocess.run(
+            [sys.executable, self.script, "--llm", "--camel-calls-per-alert", "1.0000001", "--format", "csv"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        rows = list(csv.DictReader(io.StringIO(p_csv.stdout)))
+        assert all(r["camel_calls_per_alert"] == "1.0000001" for r in rows)

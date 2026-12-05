@@ -3,7 +3,7 @@
 - **Version:** 2.2 (December 2026; closes gaps identified against `v2.0.0-track-a-baseline` and `v2.1.1-track-a-artex-validation`)
 - **Mode:** Explanation and Reference (Post-mortem and Architecture Governance)
 - **Baseline tags reviewed:** `v2.0.0-track-a-baseline`, `v2.1.0-track-a-artex-validation`, `v2.1.1-track-a-artex-validation`
-- **Target release tag:** `v2.2.0-track-a-hardened-architecture`
+- **Target release tag:** `v2.2.0-track-a-hardened-architecture` *(hardening follow-up: `v2.2.1-track-a-hardened-architecture`)*
 - **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [compliance-mapping.md](compliance-mapping.md), [panel-playbook.md](panel-playbook.md)
 
 ## Executive summary
@@ -26,6 +26,8 @@ Every `search_web` query issued during Turn 1 planning and architecture review w
 | `R2_W0` | `44` | `23.2%` | Deepening approved Round 2 defensive topics | Low (scoped by `MAIN`) |
 | `R2_IMP` | `52` | `27.4%` | Verification of Round 2 citations & math | `0` |
 | **Total** | **`190`** | **`100.0%`** | **`117/190` (`61.6%`) verification-heavy** | **Systematic blind spots** |
+
+*Note: Individually 1-decimal-rounded share percentages (`5.8 + 15.3 + 28.4 + 23.2 + 27.4`) sum to `100.1%`; exact integer query counts sum to `190`.*
 
 ### Domain hit distribution prior to Turn 3
 

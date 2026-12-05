@@ -331,6 +331,15 @@ def _fmt_rate(value: float, min_decimals: int = 2) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+def _fmt_scalar(value: float) -> str:
+    """Format a finite scalar concisely without dropping precision on close floats."""
+    norm = 0.0 if value == 0.0 else value
+    short = f"{norm:g}"
+    if float(short) == norm:
+        return short
+    return f"{norm:.12g}"
+
+
 def fmt_usd(value: float, cents: bool = False) -> str:
     """Format a USD amount with commas and optional cents."""
     if cents:
@@ -975,7 +984,10 @@ def calculate_llm_monthly_cost(
         + fresh_input_tokens * model.input_per_mtok
         + output_tokens * model.output_per_mtok
     ) / 1_000_000.0
-    return alerts_per_day * days_per_month * cost_per_alert * camel_calls_per_alert
+    _require_finite("cost_per_alert_usd", cost_per_alert)
+    total = alerts_per_day * days_per_month * cost_per_alert * camel_calls_per_alert
+    _require_finite("monthly_cost_usd", total)
+    return 0.0 if total == 0.0 else total
 
 
 def calculate_cascade_monthly_cost(
@@ -1091,13 +1103,17 @@ def calculate_validation_tco(
         raise ValueError("Validation campaign token counts must be non-negative.")
     if years < 1:
         raise ValueError(f"years must be >= 1, got {years}")
+    host_monthly_usd = 0.0 if host_monthly_usd == 0.0 else host_monthly_usd
+    campaigns_per_month = 0.0 if campaigns_per_month == 0.0 else campaigns_per_month
     if ptaas_annual_usd is not None:
         _require_finite("ptaas_annual_usd", ptaas_annual_usd)
         if ptaas_annual_usd < 0:
             raise ValueError(f"val_ptaas_annual_usd must be >= 0, got {ptaas_annual_usd}")
+        ptaas_annual_usd = 0.0 if ptaas_annual_usd == 0.0 else ptaas_annual_usd
 
     months = years * 12
-    host_mo = hosts * host_monthly_usd
+    host_mo = _require_finite("host_monthly_usd_total", hosts * host_monthly_usd)
+    host_horizon = _require_finite("host_horizon_usd", host_mo * months)
     rows: list[ValidationCostRow] = [
         ValidationCostRow(
             profile="Deterministic OSS (CALDERA / Atomic Red Team)",
@@ -1105,17 +1121,22 @@ def calculate_validation_tco(
             llm_monthly_usd=0.0,
             ptaas_monthly_usd=0.0,
             total_monthly_usd=host_mo,
-            total_horizon_usd=host_mo * months,
+            total_horizon_usd=host_horizon,
             notes="Zero LLM token spend; Firecracker KVM host compute only.",
         )
     ]
     for model in LLM_MODELS:
-        per_campaign = (
-            input_tokens_per_campaign * model.input_per_mtok
-            + output_tokens_per_campaign * model.output_per_mtok
-        ) / 1_000_000.0
-        llm_mo = campaigns_per_month * per_campaign
-        total_mo = host_mo + llm_mo
+        per_campaign = _require_finite(
+            "validation_cost_per_campaign_usd",
+            (
+                input_tokens_per_campaign * model.input_per_mtok
+                + output_tokens_per_campaign * model.output_per_mtok
+            )
+            / 1_000_000.0,
+        )
+        llm_mo = _require_finite("llm_monthly_usd", campaigns_per_month * per_campaign)
+        total_mo = _require_finite("total_monthly_usd", host_mo + llm_mo)
+        total_horizon = _require_finite("total_horizon_usd", total_mo * months)
         rows.append(
             ValidationCostRow(
                 profile=f"Agentic OSS runner + {model.name}",
@@ -1123,7 +1144,7 @@ def calculate_validation_tco(
                 llm_monthly_usd=llm_mo,
                 ptaas_monthly_usd=0.0,
                 total_monthly_usd=total_mo,
-                total_horizon_usd=total_mo * months,
+                total_horizon_usd=total_horizon,
                 notes=(
                     f"Uncached rates ({model.input_per_mtok:g} in / "
                     f"{model.output_per_mtok:g} out $/MTok)."
@@ -1131,7 +1152,8 @@ def calculate_validation_tco(
             )
         )
     if ptaas_annual_usd is not None:
-        ptaas_mo = ptaas_annual_usd / 12.0
+        ptaas_mo = _require_finite("ptaas_monthly_usd", ptaas_annual_usd / 12.0)
+        ptaas_horizon = _require_finite("ptaas_horizon_usd", ptaas_annual_usd * years)
         rows.append(
             ValidationCostRow(
                 profile="Commercial PTaaS external API (user quote)",
@@ -1139,7 +1161,7 @@ def calculate_validation_tco(
                 llm_monthly_usd=0.0,
                 ptaas_monthly_usd=ptaas_mo,
                 total_monthly_usd=ptaas_mo,
-                total_horizon_usd=ptaas_annual_usd * years,
+                total_horizon_usd=ptaas_horizon,
                 notes="User-supplied annual quote (excl. optional dedicated thin-client host).",
             )
         )
@@ -1389,17 +1411,16 @@ def render_llm_markdown(
     custom_alerts: float | None = None,
     custom_ttl: float = 300.0,
     camel_calls_per_alert: float = DEFAULT_CAMEL_CALLS_PER_ALERT,
+    show_camel_note: bool = False,
 ) -> str:
     p_miss_100_5m = poisson_cache_miss_prob(100.0, 300.0) * 100.0
     p_miss_100_1h = poisson_cache_miss_prob(100.0, 3_600.0) * 100.0
     hi_out_tokens = 4_000 if output_tokens == 1_000 else output_tokens * 4
     camel_note = (
-        ""
-        if camel_calls_per_alert == DEFAULT_CAMEL_CALLS_PER_ALERT
-        else (
-            f" CaMeL multiplier: `{camel_calls_per_alert:g}x` calls/alert "
-            "(independent per-prefix cache arrivals)."
-        )
+        f" CaMeL multiplier: `{_fmt_scalar(camel_calls_per_alert)}x` calls/alert "
+        "(independent per-prefix cache arrivals)."
+        if (show_camel_note or camel_calls_per_alert != DEFAULT_CAMEL_CALLS_PER_ALERT)
+        else ""
     )
     parts = [
         "## Tier-B SOC LLM triage monthly costs (Poisson prompt cache)",
@@ -1701,13 +1722,16 @@ def render_validation_markdown(
     output_tokens_per_campaign: int,
     years: int,
 ) -> str:
+    host_word = "host" if hosts == 1 else "hosts"
+    camp_word = "campaign/mo" if campaigns_per_month == 1 else "campaigns/mo"
     parts = [
         f"## Plane 6 autonomous validation cost model ({years}-year horizon, ADR 0004)",
         "",
         (
-            f"Assumptions: `{hosts}` Firecracker KVM host(s) at "
+            f"Assumptions: `{hosts:,}` Firecracker KVM {host_word} at "
             f"`{fmt_usd(host_monthly_usd, True)}/host/mo` (reference estimate), "
-            f"`{campaigns_per_month:g}` campaigns/mo, `{input_tokens_per_campaign:,}` input + "
+            f"`{_fmt_scalar(campaigns_per_month)}` {camp_word}, "
+            f"`{input_tokens_per_campaign:,}` input + "
             f"`{output_tokens_per_campaign:,}` output tokens/campaign."
         ),
         "",
@@ -1888,7 +1912,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--camel-calls-per-alert",
         type=float,
-        default=DEFAULT_CAMEL_CALLS_PER_ALERT,
+        default=None,
         help="CaMeL dual-LLM calls/alert multiplier > 0 (default: 1.0; e.g. 2.0).",
     )
     parser.add_argument(
@@ -1911,31 +1935,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--val-hosts",
         type=int,
-        default=DEFAULT_VAL_HOSTS,
+        default=None,
         help="Firecracker KVM runner host count (default: 1).",
     )
     parser.add_argument(
         "--val-host-monthly-usd",
         type=float,
-        default=DEFAULT_VAL_HOST_MONTHLY_USD,
+        default=None,
         help="Monthly cost USD per Firecracker KVM host (default: 350.0).",
     )
     parser.add_argument(
         "--val-campaigns-per-month",
         type=float,
-        default=DEFAULT_VAL_CAMPAIGNS_PER_MONTH,
+        default=None,
         help="Autonomous validation campaigns per month (default: 4.0).",
     )
     parser.add_argument(
         "--val-input-tokens",
         type=int,
-        default=DEFAULT_VAL_INPUT_TOKENS,
+        default=None,
         help="Uncached input tokens per agentic validation campaign (default: 1500000).",
     )
     parser.add_argument(
         "--val-output-tokens",
         type=int,
-        default=DEFAULT_VAL_OUTPUT_TOKENS,
+        default=None,
         help="Output tokens per agentic validation campaign (default: 300000).",
     )
     parser.add_argument(
@@ -1963,13 +1987,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        _require_finite("camel_calls_per_alert", args.camel_calls_per_alert)
-        if args.camel_calls_per_alert <= 0:
-            raise ValueError(
-                f"camel_calls_per_alert must be > 0, got {args.camel_calls_per_alert}"
+        explicit_camel = args.camel_calls_per_alert is not None
+        camel_mult = (
+            DEFAULT_CAMEL_CALLS_PER_ALERT
+            if args.camel_calls_per_alert is None
+            else args.camel_calls_per_alert
+        )
+        _require_finite("camel_calls_per_alert", camel_mult)
+        if camel_mult <= 0:
+            raise ValueError(f"camel_calls_per_alert must be > 0, got {camel_mult}")
+        explicit_val = args.validation or any(
+            opt is not None
+            for opt in (
+                args.val_hosts,
+                args.val_host_monthly_usd,
+                args.val_campaigns_per_month,
+                args.val_input_tokens,
+                args.val_output_tokens,
+                args.val_ptaas_annual_usd,
             )
-        explicit_camel = args.camel_calls_per_alert != DEFAULT_CAMEL_CALLS_PER_ALERT
-        explicit_val = args.validation or (args.val_ptaas_annual_usd is not None)
+        )
         explicit_ws_srv = args.workstations is not None or args.servers is not None
         explicit_ep = args.endpoints is not None or explicit_ws_srv
         explicit_sub = (
@@ -2184,7 +2221,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if show_llm:
-            camel_mult = args.camel_calls_per_alert
             hi_out_tokens = 4_000 if args.output_tokens == 1_000 else args.output_tokens * 4
             llm_entries: list[dict[str, object]] = []
             volumes = (
@@ -2393,6 +2429,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.alerts_per_day,
                     args.ttl_seconds,
                     camel_mult,
+                    show_camel_note=explicit_camel,
                 )
             )
             hi_key = (
@@ -2441,8 +2478,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ])
             if explicit_camel:
                 llm_csv_headers.append("camel_calls_per_alert")
+                camel_str = _fmt_scalar(camel_mult)
                 for row in llm_csv_rows:
-                    row.append(f"{camel_mult:g}")
+                    row.append(camel_str)
             csv_blocks.append(_csv_string(llm_csv_headers, llm_csv_rows))
 
         if show_gpu:
@@ -2485,33 +2523,57 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if show_validation:
+            val_hosts = DEFAULT_VAL_HOSTS if args.val_hosts is None else args.val_hosts
+            val_host_mo = (
+                DEFAULT_VAL_HOST_MONTHLY_USD
+                if args.val_host_monthly_usd is None
+                else (0.0 if args.val_host_monthly_usd == 0.0 else args.val_host_monthly_usd)
+            )
+            val_campaigns = (
+                DEFAULT_VAL_CAMPAIGNS_PER_MONTH
+                if args.val_campaigns_per_month is None
+                else (0.0 if args.val_campaigns_per_month == 0.0 else args.val_campaigns_per_month)
+            )
+            val_in_tok = (
+                DEFAULT_VAL_INPUT_TOKENS if args.val_input_tokens is None else args.val_input_tokens
+            )
+            val_out_tok = (
+                DEFAULT_VAL_OUTPUT_TOKENS
+                if args.val_output_tokens is None
+                else args.val_output_tokens
+            )
+            val_ptaas = (
+                None
+                if args.val_ptaas_annual_usd is None
+                else (0.0 if args.val_ptaas_annual_usd == 0.0 else args.val_ptaas_annual_usd)
+            )
             val_rows = calculate_validation_tco(
-                args.val_hosts,
-                args.val_host_monthly_usd,
-                args.val_campaigns_per_month,
-                args.val_input_tokens,
-                args.val_output_tokens,
+                val_hosts,
+                val_host_mo,
+                val_campaigns,
+                val_in_tok,
+                val_out_tok,
                 args.years,
-                args.val_ptaas_annual_usd,
+                val_ptaas,
             )
             payload["validation"] = {
                 "years": args.years,
-                "hosts": args.val_hosts,
-                "host_monthly_usd": args.val_host_monthly_usd,
-                "campaigns_per_month": args.val_campaigns_per_month,
-                "input_tokens_per_campaign": args.val_input_tokens,
-                "output_tokens_per_campaign": args.val_output_tokens,
-                "ptaas_annual_usd": args.val_ptaas_annual_usd,
+                "hosts": val_hosts,
+                "host_monthly_usd": val_host_mo,
+                "campaigns_per_month": val_campaigns,
+                "input_tokens_per_campaign": val_in_tok,
+                "output_tokens_per_campaign": val_out_tok,
+                "ptaas_annual_usd": val_ptaas,
                 "rows": [asdict(r) for r in val_rows],
             }
             md_blocks.append(
                 render_validation_markdown(
                     val_rows,
-                    args.val_hosts,
-                    args.val_host_monthly_usd,
-                    args.val_campaigns_per_month,
-                    args.val_input_tokens,
-                    args.val_output_tokens,
+                    val_hosts,
+                    val_host_mo,
+                    val_campaigns,
+                    val_in_tok,
+                    val_out_tok,
                     args.years,
                 )
             )
@@ -2531,11 +2593,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         [
                             "validation",
                             r.profile,
-                            f"{r.host_monthly_usd:.2f}",
-                            f"{r.llm_monthly_usd:.2f}",
-                            f"{r.ptaas_monthly_usd:.2f}",
-                            f"{r.total_monthly_usd:.2f}",
-                            f"{r.total_horizon_usd:.2f}",
+                            f"{round_half_up_cents(r.host_monthly_usd):.2f}",
+                            f"{round_half_up_cents(r.llm_monthly_usd):.2f}",
+                            f"{round_half_up_cents(r.ptaas_monthly_usd):.2f}",
+                            f"{round_half_up_cents(r.total_monthly_usd):.2f}",
+                            f"{round_half_up_cents(r.total_horizon_usd):.2f}",
                             r.notes,
                         ]
                         for r in val_rows
@@ -2548,7 +2610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.format == "csv":
             print("\n\n".join(csv_blocks))
         else:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         return 0
     except (ValueError, OverflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)

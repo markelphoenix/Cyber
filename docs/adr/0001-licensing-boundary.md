@@ -72,7 +72,7 @@ flowchart LR
 
 ## Verified open-source licensing boundary matrix
 
-The table below covers all **74** individual upstream component entries (strictly **1 tool per row**) verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
+The table below covers all **82** individual upstream component entries (strictly **1 tool per row**) verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
 
 | Component | Canonical repo | License | Commercial SaaS or product safe | Key trap or boundary rule |
 | :--- | :--- | :--- | :--- | :--- |
@@ -132,7 +132,8 @@ The table below covers all **74** individual upstream component entries (strictl
 | StepSecurity Harden-Runner | `step-security/harden-runner` | Apache-2.0 | Yes (agent/OSS) | Open-source runtime eBPF CI/CD runner egress/FIM security agent; enterprise SaaS dashboard is commercial. |
 | OpenBao | `openbao/openbao` | MPL-2.0 | Yes (file-level) | Community fork of HashiCorp Vault for dynamic short-lived secrets and HYOK transit KMS. |
 | Kingfisher | `mongodb/kingfisher` | Apache-2.0 | Yes | Permissive secret scanner for CI/CD repositories and artifacts ([ADR 0006](0006-cicd-supply-chain-and-ai-spm.md)). |
-| Gitleaks | `gitleaks/gitleaks` | MIT *(CLI only)* | Yes (CLI only) | CLI is `MIT`. **Trap:** official `gitleaks-action` GitHub Action is under a proprietary commercial EULA — invoke the CLI directly. |
+| Gitleaks | `gitleaks/gitleaks` | MIT *(CLI only)* | Yes (CLI only) | Permissive secret-scanning CLI. Invoke directly rather than via `gitleaks-action` (see separate row below). |
+| gitleaks-action | `gitleaks/gitleaks-action` | Proprietary EULA | No (commercial EULA) | Official GitHub Action wrapper uses a proprietary commercial EULA (`LICENSE.txt`); banned from commercial builds. Use `gitleaks/gitleaks` CLI directly. |
 | TruffleHog | `trufflesecurity/trufflehog` | AGPL-3.0 | No (AGPLv3) | Secret scanner excluded from commercial core due to `AGPL-3.0`; use `Kingfisher` or `Gitleaks` CLI. |
 | Temporal | `temporalio/temporal` | MIT | Yes | Durable workflow engine driving Plane 5 SOAR playbooks and Tier-C quorum waits ([ADR 0005](0005-control-plane-resilience-and-self-security.md)). |
 | DFIR-IRIS | `dfir-iris/iris-web` | LGPL-3.0 | Out-of-process only | Optional incident-response case manager integrated strictly via REST API. |
@@ -150,6 +151,13 @@ The table below covers all **74** individual upstream component entries (strictl
 | Garak | `NVIDIA/garak` | Apache-2.0 | Yes | Automated LLM vulnerability and prompt-injection scanner for staging AI-SPM. |
 | PyRIT | `microsoft/PyRIT` | MIT | Yes | Multi-turn AI red-teaming framework. **Note:** legacy `Azure/PyRIT` is **`archived: true`**; pin `microsoft/PyRIT`. |
 | Promptfoo | `promptfoo/promptfoo` | MIT | Yes (watch governance) | CI prompt-injection/eval harness *(OpenAI acquisition announced Mar 9, 2026; pin tagged releases)*. |
+| vLLM | `vllm-project/vllm` | Apache-2.0 | Yes | Sovereign / air-gapped local Tier-B LLM inference server (`Q-LLM` / `P-LLM`; [ADR 0005](0005-control-plane-resilience-and-self-security.md)). |
+| Vectorscan | `vectorcamp/vectorscan` | BSD-3-Clause *(+ Boost `BSL-1.0` headers)* | Yes | Cross-architecture (`x86`/`Arm`) Suricata 8 regex acceleration replacing proprietary Intel Hyperscan `v5.5+`. |
+| Sigstore Cosign | `sigstore/cosign` | Apache-2.0 | Yes | Container image, SBOM, and `Firecracker` rootfs cryptographic signing and verification gate. |
+| Envoy | `envoyproxy/envoy` | Apache-2.0 | Yes | CNCF L7 proxy supporting `Envoy CEL` temporary virtual patches (`aegismesh-v2.md`, [ADR 0004](0004-continuous-autonomous-validation.md)). |
+| Open Policy Agent (OPA) | `open-policy-agent/opa` | Apache-2.0 | Yes | Policy evaluation engine paired with `CEL` inside `aegis-mcpd` ([ADR 0003](0003-mcp-and-camel-security.md)). |
+| Headscale | `juanfont/headscale` | BSD-3-Clause | Yes | Optional self-hosted, open-source Tailscale-compatible control plane avoiding Tailscale's closed server. |
+| Trivy | `aquasecurity/trivy` | Apache-2.0 | Yes *(pin SHA; avoid `v0.69.4`)* | Referenced in Mar 19, 2026 **`CVE-2026-33634`** supply-chain compromise (`v0.69.4` / floating Action tags; [ADR 0006](0006-cicd-supply-chain-and-ai-spm.md)). AegisMesh standardizes on `Syft` + `Grype`; if using `Trivy`, pin immutable commits/digests. |
 
 > **Note on proprietary commercial platforms:** External tenant-licensed platforms (`NodeZero` by Horizon3.ai, `XBOW`, `Pentera`, `ARTEX PRO`, `PentAGI Enterprise`, `Strix Enterprise`, `MinIO AIStor`, `Jira`, `ServiceNow`, `BloodHound Enterprise`) operate under proprietary commercial terms and integrate solely as external tenant-licensed APIs or customer-owned endpoints.
 
