@@ -137,6 +137,52 @@ pub fn execute_one_click_undo(
     webauthn_policy: Option<&WebAuthnVerifierPolicy>,
     now_epoch_s: i64,
 ) -> Result<UndoAuditReceipt, UxError> {
+    let mut staged = webauthn_policy.cloned();
+    execute_one_click_undo_inner(
+        card,
+        controller,
+        operator_reason,
+        webauthn_assertion,
+        staged.as_mut(),
+        false,
+        now_epoch_s,
+    )
+}
+
+/// Executes 1-click `< 2 s` `"Oops / Undo"` rollback while also enforcing W3C WebAuthn Level 3
+/// §7.2 monotonic anti-cloning `signCount` progression on `webauthn_policy`.
+///
+/// Counter updates are staged and committed to `webauthn_policy` **only** after the rollback
+/// transition succeeds, so a failed rollback (e.g. rule already in `SIMULATE`) does not consume
+/// the operator's `signCount`.
+pub fn execute_one_click_undo_monotonic(
+    card: &ActionCard,
+    controller: &mut PolicyAutonomyController,
+    operator_reason: &str,
+    webauthn_assertion: Option<&WebAuthnAssertion>,
+    webauthn_policy: Option<&mut WebAuthnVerifierPolicy>,
+    now_epoch_s: i64,
+) -> Result<UndoAuditReceipt, UxError> {
+    execute_one_click_undo_inner(
+        card,
+        controller,
+        operator_reason,
+        webauthn_assertion,
+        webauthn_policy,
+        true,
+        now_epoch_s,
+    )
+}
+
+fn execute_one_click_undo_inner(
+    card: &ActionCard,
+    controller: &mut PolicyAutonomyController,
+    operator_reason: &str,
+    webauthn_assertion: Option<&WebAuthnAssertion>,
+    webauthn_policy: Option<&mut WebAuthnVerifierPolicy>,
+    enforce_monotonic: bool,
+    now_epoch_s: i64,
+) -> Result<UndoAuditReceipt, UxError> {
     if card.undo_action.requires_reason && operator_reason.trim().is_empty() {
         return Err(UxError::MissingUndoReason);
     }
@@ -150,11 +196,22 @@ pub fn execute_one_click_undo(
         DigestAlgorithm::Sha256,
         format!("undo:{}:{}", card.card_id, controller.rule_id).as_bytes(),
     );
+    let mut staged_policy: Option<WebAuthnVerifierPolicy> = None;
     let approver = if card.undo_action.requires_webauthn_be0 {
-        let (Some(assertion), Some(policy)) = (webauthn_assertion, webauthn_policy) else {
+        let (Some(assertion), Some(policy)) = (webauthn_assertion, webauthn_policy.as_deref())
+        else {
             return Err(UxError::WebAuthnRequired);
         };
-        if assertion
+        if enforce_monotonic {
+            let mut candidate = policy.clone();
+            if candidate
+                .verify_assertion_monotonic(assertion, &expected_hash)
+                .is_err()
+            {
+                return Err(UxError::WebAuthnRequired);
+            }
+            staged_policy = Some(candidate);
+        } else if assertion
             .verify_with_policy(&expected_hash, policy)
             .is_err()
         {
@@ -173,6 +230,9 @@ pub fn execute_one_click_undo(
         card.card_id,
         operator_reason.trim()
     ))?;
+    if let (Some(target_policy), Some(updated)) = (webauthn_policy, staged_policy) {
+        *target_policy = updated;
+    }
     let ttl_s = i64::from(card.undo_action.default_exception_ttl_hours) * 3_600;
     let exception = ScopedException {
         exception_id: format!("exc-{}-{}", card.card_id, now_epoch_s),
@@ -634,6 +694,10 @@ mod tests {
             fix_and_prove_blocked: None,
         })
         .unwrap();
+        let mut ctrl_b = ctrl.clone();
+        ctrl_b.rule_id = "rule-travel-02".into();
+        let mut ctrl_c = ctrl.clone();
+        ctrl_c.rule_id = "rule-travel-03".into();
 
         // Missing reason rejected
         assert_eq!(
@@ -707,6 +771,91 @@ mod tests {
         assert_eq!(ctrl.state, AutonomyState::Simulate);
         assert!(!receipt.exception.silently_suppressed);
         assert_eq!(receipt.exception.expires_at_s, 1000 + 24 * 3600);
+
+        // Monotonic undo helper must NOT consume signCount when rollback transition fails (already Simulate).
+        let pk = aegis_core::WebAuthnPublicKey::from_p256_verifying_key(sk.verifying_key(), None);
+        let cred_key = pk.counter_key();
+        let a_5 = WebAuthnAssertion::sign_es256(
+            "admin@acme.internal",
+            "tenant-acme",
+            "console.acme.internal",
+            "https://console.acme.internal",
+            Digest::compute(
+                DigestAlgorithm::Sha256,
+                b"undo:card-2026-12-05-0184:rule-travel-01",
+            ),
+            aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+            5,
+            None,
+            &sk,
+        );
+        assert!(matches!(
+            execute_one_click_undo_monotonic(
+                &card,
+                &mut ctrl,
+                "Already simulated",
+                Some(&a_5),
+                Some(&mut policy),
+                1001
+            ),
+            Err(UxError::Rollback(_))
+        ));
+        assert_eq!(policy.stored_sign_count(&cred_key), 0);
+
+        // Once in Enforce, signCount = 5 succeeds and replay/regression on another rule is blocked.
+        let a_b5 = WebAuthnAssertion::sign_es256(
+            "admin@acme.internal",
+            "tenant-acme",
+            "console.acme.internal",
+            "https://console.acme.internal",
+            Digest::compute(
+                DigestAlgorithm::Sha256,
+                b"undo:card-2026-12-05-0184:rule-travel-02",
+            ),
+            aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+            5,
+            None,
+            &sk,
+        );
+        execute_one_click_undo_monotonic(
+            &card,
+            &mut ctrl_b,
+            "Verified travel B",
+            Some(&a_b5),
+            Some(&mut policy),
+            1002,
+        )
+        .expect("monotonic 0 -> 5 succeeds");
+        assert_eq!(policy.stored_sign_count(&cred_key), 5);
+
+        for stale_count in [5u32, 4, 0] {
+            let stale = WebAuthnAssertion::sign_es256(
+                "admin@acme.internal",
+                "tenant-acme",
+                "console.acme.internal",
+                "https://console.acme.internal",
+                Digest::compute(
+                    DigestAlgorithm::Sha256,
+                    b"undo:card-2026-12-05-0184:rule-travel-03",
+                ),
+                aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+                stale_count,
+                None,
+                &sk,
+            );
+            assert_eq!(
+                execute_one_click_undo_monotonic(
+                    &card,
+                    &mut ctrl_c,
+                    "Stale counter",
+                    Some(&stale),
+                    Some(&mut policy),
+                    1003
+                ),
+                Err(UxError::WebAuthnRequired)
+            );
+        }
+        assert_eq!(ctrl_c.state, AutonomyState::Enforce);
     }
 
     #[test]

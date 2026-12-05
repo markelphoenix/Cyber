@@ -525,6 +525,15 @@ async fn serve_ui_wizard_spend_cap_undo_persist_across_restart_and_verify_dual_p
     );
     assert_eq!(st2["merkle_summary"]["tree_size"], 4);
     assert_eq!(st2["merkle_summary"]["chain_valid"], true);
+    let secops_banner = st2["progressive_status"]["secops_power"]
+        .as_str()
+        .expect("secops_power string");
+    assert!(
+        secops_banner.ends_with(" tee=verified"),
+        "expected formatted tee=verified banner, got: {secops_banner}"
+    );
+    assert!(!secops_banner.contains("Some("));
+    assert!(!secops_banner.contains("None"));
 
     // Verify full Merkle chain + inclusion proofs via POST /api/merkle/verify
     let ver = send_http(addr2, "POST", "/api/merkle/verify", None, &post_hdrs2, "{}").await;
@@ -941,5 +950,175 @@ async fn serve_ui_compiled_binary_starts_without_stack_overflow_and_refuses_non_
 
     let _ = child.kill().await;
     let _ = child.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_ui_enforces_monotonic_webauthn_sign_count_across_cards_and_restart() {
+    let dir = fresh_temp_dir("signcount");
+
+    let (addr1, srv1) = spawn_ui(dir.clone()).await;
+    let origin1 = format!("http://{addr1}");
+    let post_hdrs1 = [
+        ("Content-Type", "application/json"),
+        ("Origin", origin1.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+
+    // Load the enrolled single-box ES256 keys persisted inside state_dir to simulate real hardware assertions.
+    let keys_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("signer_keys.json")).expect("read signer_keys.json"),
+    )
+    .expect("parse signer_keys.json");
+    let primary_bytes: [u8; 32] = hex::decode(
+        keys_json["approver_primary_p256_hex"]
+            .as_str()
+            .expect("primary hex"),
+    )
+    .expect("decode primary")
+    .try_into()
+    .expect("32-byte primary key");
+    let deputy_bytes: [u8; 32] = hex::decode(
+        keys_json["approver_deputy_p256_hex"]
+            .as_str()
+            .expect("deputy hex"),
+    )
+    .expect("decode deputy")
+    .try_into()
+    .expect("32-byte deputy key");
+    let primary_sk = P256SigningKey::from_bytes(&primary_bytes.into()).unwrap();
+    let deputy_sk = P256SigningKey::from_bytes(&deputy_bytes.into()).unwrap();
+
+    // Undo card-0184 with enrolled primary key at signCount = 50 -> 200 OK.
+    let hash_184 = Digest::compute(
+        DigestAlgorithm::Sha256,
+        b"undo:card-2026-12-05-0184:rule-travel-signin-01",
+    );
+    let primary_50 = WebAuthnAssertion::sign_es256(
+        "local-admin@aegismesh.local",
+        "tenant-local-singlebox",
+        "console.local.aegismesh",
+        "https://console.local.aegismesh",
+        hash_184,
+        WEBAUTHN_FLAGS_L3_HARDWARE,
+        50,
+        Some("local-yk-primary".into()),
+        &primary_sk,
+    );
+    let r_184 = send_http(
+        addr1,
+        "POST",
+        "/api/action-cards/card-2026-12-05-0184/undo",
+        None,
+        &post_hdrs1,
+        &json!({"reason": "External hardware key undo at 50", "webauthn_assertion": primary_50})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(r_184.status_code, 200, "{}", r_184.body);
+
+    srv1.abort();
+
+    // Restart against the same state_dir: persisted sign_counts MUST still block replay/regression.
+    let (addr2, srv2) = spawn_ui(dir.clone()).await;
+    let origin2 = format!("http://{addr2}");
+    let post_hdrs2 = [
+        ("Content-Type", "application/json"),
+        ("Origin", origin2.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+
+    let hash_185 = Digest::compute(
+        DigestAlgorithm::Sha256,
+        b"undo:card-2026-12-05-0185:rule-billing-probe-02",
+    );
+    for (bad_count, label) in [
+        (50u32, "replay"),
+        (49u32, "regression"),
+        (0u32, "downgrade"),
+    ] {
+        let mut stale = WebAuthnAssertion::sign_es256(
+            " LOCAL-ADMIN@AEGISMESH.LOCAL ",
+            "tenant-local-singlebox",
+            "console.local.aegismesh",
+            "https://console.local.aegismesh",
+            hash_185.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            bad_count,
+            None, // omit unsigned outer credential_id to verify bypass resistance
+            &primary_sk,
+        );
+        if bad_count == 50 {
+            stale.credential_id = Some("local-yk-primary".into());
+        }
+        let resp = send_http(
+            addr2,
+            "POST",
+            "/api/action-cards/card-2026-12-05-0185/undo",
+            None,
+            &post_hdrs2,
+            &json!({"reason": format!("Stale {label}"), "webauthn_assertion": stale}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            resp.status_code, 403,
+            "expected 403 for {label} signCount={bad_count}, got {}: {}",
+            resp.status_code, resp.body
+        );
+    }
+
+    // Confirm card-0185 is untouched and Merkle tree size did not advance on rejected attempts.
+    let st_mid = send_http(addr2, "GET", "/api/state", None, &[], "")
+        .await
+        .json();
+    assert_eq!(st_mid["merkle_summary"]["tree_size"], 3);
+    assert_eq!(st_mid["action_cards"][1]["can_undo"], true);
+
+    // Local auto-sign undo on card-0185 MUST advance past persisted 50 (-> 51), not regress to 2.
+    let r_185_auto = send_http(
+        addr2,
+        "POST",
+        "/api/action-cards/card-2026-12-05-0185/undo",
+        None,
+        &post_hdrs2,
+        r#"{"reason":"Auto-sign advances past external signCount 50"}"#,
+    )
+    .await;
+    assert_eq!(r_185_auto.status_code, 200, "{}", r_185_auto.body);
+
+    let disk_state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("state.json")).expect("read state.json"),
+    )
+    .expect("parse state.json");
+    assert_eq!(disk_state["webauthn_sign_count"], 51);
+
+    // Distinct deputy key tracks an independent counter and allows counterless 0 -> 0.
+    let hash_186 = Digest::compute(
+        DigestAlgorithm::Sha256,
+        b"undo:card-2026-12-05-0186:rule-device-code-03",
+    );
+    let deputy_0 = WebAuthnAssertion::sign_es256(
+        "deputy-admin@aegismesh.local",
+        "tenant-local-singlebox",
+        "console.local.aegismesh",
+        "https://console.local.aegismesh",
+        hash_186,
+        WEBAUTHN_FLAGS_L3_HARDWARE,
+        0,
+        Some("local-yk-deputy".into()),
+        &deputy_sk,
+    );
+    let r_186 = send_http(
+        addr2,
+        "POST",
+        "/api/action-cards/card-2026-12-05-0186/undo",
+        None,
+        &post_hdrs2,
+        &json!({"reason": "Deputy counterless undo", "webauthn_assertion": deputy_0}).to_string(),
+    )
+    .await;
+    assert_eq!(r_186.status_code, 200, "{}", r_186.body);
+
+    srv2.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

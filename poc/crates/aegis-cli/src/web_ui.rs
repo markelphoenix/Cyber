@@ -27,7 +27,7 @@ use aegis_recorder::{
 use aegis_ux::{
     ActionCard, AutomationComfort, CloudStack, EscalationSpec, IndustryPreset, ProgressiveView,
     RecommendedAction, ScopedException, TenantPresetBundle, UndoActionSpec, evaluate_llm_spend_cap,
-    execute_one_click_undo, lint_autopilot_vocabulary, render_progressive_status,
+    execute_one_click_undo_monotonic, lint_autopilot_vocabulary, render_progressive_status,
     run_three_question_wizard,
 };
 use aegis_validation::{
@@ -147,6 +147,8 @@ struct PersistedConsoleState {
     #[serde(default)]
     last_merkle_root_digest: Option<String>,
     webauthn_sign_count: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    webauthn_sign_counts: BTreeMap<String, u32>,
 }
 
 struct RuntimeKeys {
@@ -552,6 +554,7 @@ fn build_initial_state() -> PersistedConsoleState {
         merkle_seq: 0,
         last_merkle_root_digest: None,
         webauthn_sign_count: 1,
+        webauthn_sign_counts: BTreeMap::new(),
     }
 }
 
@@ -1809,11 +1812,35 @@ async fn handle_undo_card(
         DigestAlgorithm::Sha256,
         format!("undo:{card_id}:{rule_id}").as_bytes(),
     );
-    let mut next_sign_count = inner.data.webauthn_sign_count;
+    let primary_cred_key = WebAuthnPublicKey::from_p256_verifying_key(
+        state.keys.approver_primary.verifying_key(),
+        Some("local-yk-primary".to_string()),
+    )
+    .counter_key();
+    let mut policy_clone = state.keys.webauthn_policy.clone();
+    policy_clone.sign_counts = inner.data.webauthn_sign_counts.clone();
+    // Preserve monotonicity when upgrading legacy state.json files that predate per-key sign_counts.
+    if inner.data.webauthn_sign_count > 1 && policy_clone.stored_sign_count(&primary_cred_key) == 0
+    {
+        policy_clone
+            .sign_counts
+            .insert(primary_cred_key.clone(), inner.data.webauthn_sign_count);
+    }
+
     let assertion = match req.webauthn_assertion {
         Some(external) => external,
         None => {
-            next_sign_count = next_sign_count.saturating_add(1);
+            let base_count = inner
+                .data
+                .webauthn_sign_count
+                .max(policy_clone.stored_sign_count(&primary_cred_key));
+            let Some(next_count) = base_count.checked_add(1) else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "WebAuthn L3 signCount saturated at u32::MAX; re-enroll hardware credential"})),
+                )
+                    .into_response();
+            };
             WebAuthnAssertion::sign_es256(
                 "local-admin@aegismesh.local",
                 TENANT_ID,
@@ -1821,7 +1848,7 @@ async fn handle_undo_card(
                 LOCAL_WEBAUTHN_ORIGIN,
                 expected_hash,
                 WEBAUTHN_FLAGS_L3_HARDWARE,
-                next_sign_count,
+                next_count,
                 Some("local-yk-primary".to_string()),
                 &state.keys.approver_primary,
             )
@@ -1829,19 +1856,19 @@ async fn handle_undo_card(
     };
 
     let now_s = now_epoch_s();
-    let receipt = match execute_one_click_undo(
+    let receipt = match execute_one_click_undo_monotonic(
         &card_snapshot,
         &mut ctrl_clone,
         trimmed_reason,
         Some(&assertion),
-        Some(&state.keys.webauthn_policy),
+        Some(&mut policy_clone),
         now_s,
     ) {
         Ok(r) => r,
         Err(aegis_ux::UxError::WebAuthnRequired) => {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "WebAuthn L3 (BE=0, BS=0, UV=true) cryptographic signature verification failed"})),
+                Json(json!({"error": "WebAuthn L3 (BE=0, BS=0, UV=true) cryptographic signature or monotonic signCount verification failed"})),
             )
                 .into_response();
         }
@@ -1853,6 +1880,10 @@ async fn handle_undo_card(
                 .into_response();
         }
     };
+    let next_sign_count = inner
+        .data
+        .webauthn_sign_count
+        .max(policy_clone.stored_sign_count(&primary_cred_key));
 
     let ts_utc = format_utc_rfc3339(now_s);
     let next_seq = inner.data.merkle_seq.saturating_add(1);
@@ -1887,6 +1918,7 @@ async fn handle_undo_card(
 
     let mut next_data = inner.data.clone();
     next_data.webauthn_sign_count = next_sign_count;
+    next_data.webauthn_sign_counts = policy_clone.sign_counts;
     next_data.merkle_seq = next_seq;
     next_data.last_merkle_root_digest =
         Some(merkle_entry.checkpoint.root_digest.as_prefixed_string());
