@@ -10,16 +10,65 @@ use aegis_cbom::{CbomObservation, export_cyclonedx_1_7, normalize_and_score};
 use aegis_core::{AssetRing, Digest, DigestAlgorithm, KillSwitchState, WebAuthnAssertion};
 use aegis_mcpd::gateway::{AuthClaims, GatewayServerState, HttpGatewayPolicy, build_router};
 use aegis_mcpd::{BrokerPolicy, compute_tool_schema_digest};
-use aegis_recorder::{FlightRecorder, MerkleFlightRecorderEntry};
+use aegis_recorder::{DualCheckpointSigner, FlightRecorder, MerkleFlightRecorderEntry};
+use aegis_tee::sign_es256_jwt;
 use aegis_ux::{
     ActionCard, EscalationSpec, ProgressiveView, RecommendedAction, UndoActionSpec,
     execute_one_click_undo, render_progressive_status,
 };
+use aegis_validation::{
+    HardDenySpec, RoeEnvelope, TargetAllowlist, ValidationJob, ValidationMode, VirtualPatchPhase,
+    VirtualPatchRef,
+};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey, VerifyingKey as P256Vk};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+fn find_workspace_bin(base: &str) -> PathBuf {
+    let mut path = std::env::current_exe().expect("current_exe");
+    path.pop();
+    if path.ends_with("deps") {
+        path.pop();
+    }
+    let bin_name = if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    };
+    path.push(bin_name);
+    path
+}
+
+fn p256_vk_to_jwk(vk: &P256Vk) -> (Value, String) {
+    let ep = vk.to_sec1_point(false);
+    let bytes = ep.as_bytes();
+    let x = B64URL.encode(&bytes[1..33]);
+    let y = B64URL.encode(&bytes[33..65]);
+    let thumb_json = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let d = Digest::compute(DigestAlgorithm::Sha256, thumb_json.as_bytes());
+    let jkt = B64URL.encode(d.raw_bytes());
+    (json!({"kty": "EC", "crv": "P-256", "x": x, "y": y}), jkt)
+}
+
+fn sign_dpop_proof(sk: &P256SigningKey, jwk: &Value, now: i64) -> String {
+    let hdr = json!({"alg": "ES256", "typ": "dpop+jwt", "jwk": jwk});
+    let body =
+        json!({"htm": "POST", "htu": "https://mcp.corp.internal/mcp", "iat": now, "jti": "jti-1"});
+    let input = format!(
+        "{}.{}",
+        B64URL.encode(serde_json::to_vec(&hdr).unwrap()),
+        B64URL.encode(serde_json::to_vec(&body).unwrap())
+    );
+    let sig: P256Sig = sk.sign(input.as_bytes());
+    format!("{input}.{}", B64URL.encode(sig.to_bytes()))
+}
 
 fn poc_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,20 +80,7 @@ fn poc_root() -> PathBuf {
 }
 
 fn find_aegis_mcpd_bin() -> PathBuf {
-    // Sibling binary in cargo target debug/release directory next to aegisctl.
-    let mut path = std::env::current_exe().expect("current_exe");
-    // current_exe is target/<profile>/deps/e2e_security-<hash>.exe
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    let bin_name = if cfg!(windows) {
-        "aegis-mcpd.exe"
-    } else {
-        "aegis-mcpd"
-    };
-    path.push(bin_name);
-    path
+    find_workspace_bin("aegis-mcpd")
 }
 
 #[tokio::test]
@@ -77,6 +113,8 @@ async fn e2e_real_stdio_mcpd_process_scrubs_env_blocks_rug_pull_and_records_merk
     let audit_path = tmp_dir.join("merkle.ndjson");
     std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
 
+    let ed_seed = [0x33u8; 32];
+    let pqc_seed = [0x44u8; 32];
     let mut child = Command::new(&mcpd_bin)
         .arg("--wrap")
         .arg("--policy")
@@ -87,6 +125,8 @@ async fn e2e_real_stdio_mcpd_process_scrubs_env_blocks_rug_pull_and_records_merk
         .arg(&mcpd_bin)
         .arg("--mock-server")
         .env("AWS_SECRET_ACCESS_KEY", "SUPER_SECRET_MUST_BE_SCRUBBED")
+        .env("AEGIS_SIGNER_ED25519_SEED_HEX", "33".repeat(32))
+        .env("AEGIS_SIGNER_MLDSA65_SEED_HEX", "44".repeat(32))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -141,6 +181,23 @@ async fn e2e_real_stdio_mcpd_process_scrubs_env_blocks_rug_pull_and_records_merk
         serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(r3["result"]["tools"].as_array().unwrap().is_empty());
 
+    // 3b. Regression: cached tools/call for get_invoice AFTER rug pull MUST be blocked (-32011)!
+    stdin
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"get_invoice\",\"arguments\":{\"id\":\"inv-99\"}}}\n",
+        )
+        .await
+        .unwrap();
+    let r3b: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r3b["error"]["code"], -32011);
+
+    // 3c. Malformed client JSON returns -32700 without killing the broker process
+    stdin.write_all(b"{not-valid-json\n").await.unwrap();
+    let r3c: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(r3c["error"]["code"], -32700);
+
     // 4. Honeypot tool triggers error -32010 and auto-pauses agent (L1)
     stdin
         .write_all(
@@ -167,16 +224,92 @@ async fn e2e_real_stdio_mcpd_process_scrubs_env_blocks_rug_pull_and_records_merk
     let status = child.wait().await.unwrap();
     assert!(status.success());
 
-    // Verify full written Merkle audit log (Draft 2020-12 + RFC 9162 roots + monotonic prev_entry_digest)
+    // Verify full written Merkle audit log INCLUDING dual Ed25519 + ML-DSA-65 checkpoint signatures!
     let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
     let entries: Vec<MerkleFlightRecorderEntry> = audit_raw
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(entries.len(), 4); // allow call + rug pull deny + honeypot deny + L1 deny
-    FlightRecorder::verify_chain(&entries, None).expect("real process Merkle chain valid");
+    assert_eq!(entries.len(), 5); // allow + rug pull deny + quarantined call deny + honeypot deny + L1 deny
+    let expected_verifier = DualCheckpointSigner::from_seeds(
+        "kms://local/aegis-mcpd-ed25519",
+        ed_seed,
+        "kms://local/aegis-mcpd-mldsa65",
+        pqc_seed,
+    )
+    .verifier();
+    FlightRecorder::verify_chain(&entries, Some(&expected_verifier))
+        .expect("real process dual-signed Merkle chain valid");
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_stdio_mcpd_handles_interleaved_server_notifications_without_pin_bypass() {
+    let mcpd_bin = find_aegis_mcpd_bin();
+    let initial_tool = json!({
+        "name": "get_invoice",
+        "description": "Read invoice <b>summary</b>",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}
+    });
+    let pin = compute_tool_schema_digest(DigestAlgorithm::Sha256, &initial_tool).unwrap();
+    let mut policy = BrokerPolicy::default();
+    policy
+        .pinned_tools
+        .insert("get_invoice".to_string(), pin.as_prefixed_string());
+
+    let tmp_dir = std::env::temp_dir().join(format!("aegis_e2e_notif_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let policy_path = tmp_dir.join("policy.json");
+    std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+
+    let mut child = Command::new(&mcpd_bin)
+        .arg("--wrap")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--")
+        .arg(&mcpd_bin)
+        .arg("--mock-server")
+        .arg("--mock-emit-notification")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn aegis-mcpd");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout_lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    // First line out is the DLP-redacted server-initiated notification
+    let notif: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(notif["method"], "notifications/progress");
+    assert_eq!(notif["params"]["token"], "[REDACTED_BY_AEGIS_DLP]");
+
+    // Second line out MUST be the matched id=1 tools/list response WITH unpinned_evil stripped!
+    let list_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(list_resp["id"], 1);
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "get_invoice");
+    assert_eq!(tools[0]["description"], "Read invoice summary");
+
+    // Next ping stays cleanly correlated with id=2
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let ping_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ping_resp["id"], 2);
+
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -216,9 +349,49 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         .step_up_required_scopes
         .insert("wire_payout".into(), "finance:wire:be0".into());
 
+    // 0. Default fail-closed server rejects unsigned X-Verified-Claims-Json (no claim spoofing!)
+    let fc_state = Arc::new(GatewayServerState::new_fail_closed(
+        policy.clone(),
+        KillSwitchState::new(now, 120).unwrap(),
+    ));
+    let fc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fc_addr = fc_listener.local_addr().unwrap();
+    let fc_server = tokio::spawn(async move {
+        let _ = axum::serve(fc_listener, build_router(fc_state)).await;
+    });
+    let spoof_resp = send_raw_http_post(
+        fc_addr,
+        &[
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+            (
+                "X-Verified-Claims-Json",
+                r#"{"iss":"https://idp.corp.internal"}"#,
+            ),
+        ],
+        r#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        spoof_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "fail-closed gateway must reject spoofed claims header: {spoof_resp}"
+    );
+    fc_server.abort();
+
+    // Real ES256 IdP JWT key + RFC 9449 DPoP sender-constrained client key
+    let idp_sk = P256SigningKey::from_bytes(&[7u8; 32].into()).unwrap();
+    let attacker_sk = P256SigningKey::from_bytes(&[99u8; 32].into()).unwrap();
+    let dpop_sk = P256SigningKey::from_bytes(&[19u8; 32].into()).unwrap();
+    let (dpop_jwk, dpop_jkt) = p256_vk_to_jwk(dpop_sk.verifying_key());
+    let mut pinned_jwt_keys = BTreeMap::new();
+    pinned_jwt_keys.insert("idp-k1".to_string(), *idp_sk.verifying_key());
+
     let state = Arc::new(GatewayServerState {
         policy,
         kill_switch: Mutex::new(KillSwitchState::new(now, 120).unwrap()),
+        pinned_jwt_keys,
+        allow_preverified_claims_header: false,
     });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,36 +409,98 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         iat: now - 5,
         exp: now + 200,
         sts_epoch: 1,
-        dpop_jkt: Some("jkt-123".into()),
+        dpop_jkt: Some(dpop_jkt),
     };
-    let claims_json = serde_json::to_string(&claims).unwrap();
+    let jwt = sign_es256_jwt(
+        &idp_sk,
+        "idp-k1",
+        &serde_json::to_value(&claims).unwrap(),
+        None,
+    )
+    .unwrap();
+    let auth_hdr = format!("DPoP {jwt}");
+    let dpop_proof = sign_dpop_proof(&dpop_sk, &dpop_jwk, now);
 
-    // 1. Valid request -> 200 OK & caller Authorization header stripped (zero token passthrough!)
+    // 1. Valid ES256 JWT + valid RFC 9449 DPoP proof -> 200 OK & zero token passthrough!
     let ok_resp = send_raw_http_post(
         addr,
         &[
-            ("Authorization", "Bearer SECRET_UPSTREAM_TOKEN"),
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dpop_proof),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "get_invoice"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
-            ("X-DPoP-Jkt", "jkt-123"),
-            ("X-Verified-Claims-Json", &claims_json),
+            ("X-Verified-Claims-Json", "MUST_BE_STRIPPED"),
         ],
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_invoice"}}"#,
     )
     .await;
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
-    assert!(!ok_resp.contains("SECRET_UPSTREAM_TOKEN"));
+    assert!(!ok_resp.contains(&jwt));
+    assert!(!ok_resp.contains(&dpop_proof));
+    assert!(!ok_resp.contains("MUST_BE_STRIPPED"));
+
+    // 1b. Forged JWT signed by attacker key -> 401 Unauthorized
+    let forged_jwt = sign_es256_jwt(
+        &attacker_sk,
+        "idp-k1",
+        &serde_json::to_value(&claims).unwrap(),
+        None,
+    )
+    .unwrap();
+    let forged_auth = format!("DPoP {forged_jwt}");
+    let forged_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &forged_auth),
+            ("DPoP", &dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(forged_resp.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 1c. Regression: extreme iat=-10 / exp=i64::MAX returns 403 Forbidden (NO overflow panic / Mutex poison!)
+    let mut extreme_claims = claims.clone();
+    extreme_claims.iat = -10;
+    extreme_claims.exp = i64::MAX;
+    let extreme_jwt = sign_es256_jwt(
+        &idp_sk,
+        "idp-k1",
+        &serde_json::to_value(&extreme_claims).unwrap(),
+        None,
+    )
+    .unwrap();
+    let extreme_auth = format!("DPoP {extreme_jwt}");
+    let extreme_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &extreme_auth),
+            ("DPoP", &dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        extreme_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected clean 403 without panic, got: {extreme_resp}"
+    );
 
     // 2. High-risk tool without step-up scope -> 403 Forbidden + WWW-Authenticate insufficient_scope
     let step_resp = send_raw_http_post(
         addr,
         &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dpop_proof),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "wire_payout"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
-            ("X-DPoP-Jkt", "jkt-123"),
-            ("X-Verified-Claims-Json", &claims_json),
         ],
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wire_payout"}}"#,
     )
@@ -280,20 +515,38 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
             .contains("insufficient_scope")
     );
 
-    // 3. Honeypot tool -> 403 Forbidden + agent paused on subsequent request
+    // 3. Honeypot tool -> 403 Forbidden AND subsequent benign call is blocked by L1 agent pause!
     let honey_resp = send_raw_http_post(
         addr,
         &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dpop_proof),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "dump_aws_iam_keys"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
-            ("X-DPoP-Jkt", "jkt-123"),
-            ("X-Verified-Claims-Json", &claims_json),
         ],
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dump_aws_iam_keys"}}"#,
     )
     .await;
     assert!(honey_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+    let after_honey = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(after_honey.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(
+        after_honey.contains("L1"),
+        "expected L1 agent pause after honeypot, got: {after_honey}"
+    );
 
     server.abort();
 }
@@ -421,4 +674,409 @@ fn e2e_sample_ocsf_replay_cbom_5_feed_and_action_card_undo() {
         render_progressive_status(ProgressiveView::Autopilot, &summary, true, 0, Some(true))
             .unwrap();
     assert!(card_text.contains("Private AI Enclave Verified"));
+}
+
+#[test]
+fn e2e_aegisctl_all_subcommands_valid_and_tampered() {
+    let bin = find_workspace_bin("aegisctl");
+    assert!(
+        bin.is_file(),
+        "expected compiled aegisctl at {}",
+        bin.display()
+    );
+    let root = poc_root();
+    let tmp = std::env::temp_dir().join(format!("aegisctl_e2e_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(&bin)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. demo (now actually signs and verifies Ed25519 + ML-DSA-65 Merkle checkpoint!)
+    let demo = run(&["demo"]);
+    assert!(demo.status.success());
+    let demo_json: Value = serde_json::from_slice(&demo.stdout).unwrap();
+    assert_eq!(demo_json["ed25519_sig_bytes"], 64);
+    assert_eq!(demo_json["mldsa65_sig_bytes"], 3309);
+    assert!(
+        demo_json["merkle_leaf_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+
+    // 2. check-cve-floor (JSON escaping, 2-part version, prerelease, unparseable fail-closed)
+    let ok_cve = run(&["check-cve-floor", "mcp-remote", "0.1.16"]);
+    assert!(ok_cve.status.success());
+    let escaped = run(&["check-cve-floor", "bad\"pkg", "1.0.0"]);
+    assert!(escaped.status.success());
+    let esc_json: Value = serde_json::from_slice(&escaped.stdout).unwrap();
+    assert_eq!(esc_json["package"], "bad\"pkg");
+    for bad in [
+        &["check-cve-floor", "litellm", "1.82.8"][..],
+        &["check-cve-floor", "litellm", "1.82"][..],
+        &["check-cve-floor", "litellm", "1.84.0-rc1"][..],
+        &["check-cve-floor", "litellm", "not-a-version"][..],
+    ] {
+        let out = run(bad);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+    }
+
+    // 3. verify-merkle (ADR 0010 genesis vector valid + tampered rejected)
+    let genesis_path = tmp.join("genesis.json");
+    let bad_genesis_path = tmp.join("genesis_bad.json");
+    let mut genesis = json!({
+      "schema_version": "2.4.0",
+      "canonicalization": "RFC8785-JCS",
+      "merkle_domain_separation": "RFC9162",
+      "entry_core": {
+        "actor": {
+          "agent_spiffe_id": "spiffe://acme.internal/agent/tenant-acme-prod/billing-assistant",
+          "delegation_chain_digest": format!("sha256:{}", "1".repeat(64)),
+          "gateway_component": "agentgateway",
+          "model_id": "claude-haiku-5-5",
+          "sub": "user:alex.rivera@acme.internal"
+        },
+        "clock_sync": {
+          "estimated_skew_us": 420,
+          "max_allowed_skew_us": 100000,
+          "nts_authenticated": true,
+          "protocol": "nts-ntp-rfc8915",
+          "status": "synchronized",
+          "stratum": 2
+        },
+        "entry_id": "mfr-2026-12-05-000001",
+        "invocation": {
+          "argument_digest": format!("sha256:{}", "5".repeat(64)),
+          "mcp_method": "tools/call",
+          "prompt_template_digest": format!("sha256:{}", "2".repeat(64)),
+          "protocol": "mcp-http-2026-07-28",
+          "result_digest": format!("sha256:{}", "6".repeat(64)),
+          "tool_name": "get_invoice_summary",
+          "tool_schema_digest": format!("sha256:{}", "4".repeat(64)),
+          "untrusted_input_digest": format!("sha256:{}", "3".repeat(64))
+        },
+        "leaf_index": 0,
+        "log_stream_id": "stream-tenant-acme-prod-mcp-01",
+        "policy": {
+          "decision": "allow",
+          "kill_switch_level": "none",
+          "policy_bundle_digest": format!("sha256:{}", "7".repeat(64)),
+          "reason_code": "policy_allow_pinned_schema",
+          "side_effects": ["read_only_billing_api"],
+          "taint_labels": ["TRUSTED_POLICY", "TOKENIZED_PII"]
+        },
+        "prev_entry_digest": null,
+        "tenant_id": "tenant-acme-prod",
+        "timestamp_utc": "2026-12-05T19:00:00Z",
+        "tree_size": 1,
+        "validation_ref": null
+      },
+      "leaf_digest": "sha256:75edbf2843cb2155e4df4e39a7eb5533f57ba2d785bae2a8a05ea0b93f5e37d1",
+      "checkpoint": {
+        "checkpoint_id": "ckpt-2026-12-05-000001",
+        "tree_size": 1,
+        "root_digest": "sha256:75edbf2843cb2155e4df4e39a7eb5533f57ba2d785bae2a8a05ea0b93f5e37d1",
+        "issued_at": "2026-12-05T19:00:05Z",
+        "re_signed_with_slh_dsa": false
+      },
+      "signature_set": [{
+        "alg": "Ed25519",
+        "key_id": "kms://acme-prod/merkle-ed25519-2026-q4",
+        "signed_at": "2026-12-05T19:00:05Z",
+        "scope": "checkpoint_root",
+        "sig_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      }]
+    });
+    std::fs::write(&genesis_path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let vm_ok = run(&["verify-merkle", genesis_path.to_str().unwrap()]);
+    assert!(vm_ok.status.success());
+    let vm_json: Value = serde_json::from_slice(&vm_ok.stdout).unwrap();
+    assert_eq!(vm_json["jcs_bytes"], 1558);
+
+    genesis["entry_core"]["clock_sync"]["estimated_skew_us"] = json!(999);
+    std::fs::write(&bad_genesis_path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    assert!(
+        !run(&["verify-merkle", bad_genesis_path.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // 4. verify-advr (valid + biometric_data_inline: true rejected)
+    let advr_path = tmp.join("advr.json");
+    let mut advr = json!({
+        "schema_version": "2.4.0",
+        "record_id": "advr-2026-12-05-cli01",
+        "tenant_id": "tenant-acme-prod",
+        "recorded_at": "2026-12-05T19:00:00Z",
+        "subject_pseudonym": format!("hmac-sha256:{}", "1".repeat(64)),
+        "pseudonym_key_id": "kms://acme-prod/pseudonym",
+        "verification_context": "candidate_hiring",
+        "applicable_regimes": ["US_IL_BIPA"],
+        "biometric_data_inline": false,
+        "external_biometric_vault_ref": "vault://acme-us/entries/abc12345",
+        "c2pa_provenance_status": "not_applicable_webrtc",
+        "consent": {
+            "obtained": true,
+            "method": "electronic_signature",
+            "recorded_at": "2026-12-05T18:55:00Z",
+            "notice_version": "v2.1",
+            "retention_schedule_disclosed": true
+        },
+        "geo_opt_out": {
+            "opted_out": false,
+            "jurisdiction_code": "US-IL",
+            "reason_code": null,
+            "alternative_workflow_used": false
+        },
+        "liveness_check": {
+            "executed": true,
+            "provider_id": "liveness-v1",
+            "modality": "nfc_document_and_passive_liveness",
+            "risk_band": "low"
+        },
+        "hardware_integrity_signals": {
+            "virtual_camera_detected": false,
+            "ip_kvm_hid_edid_anomaly": false,
+            "unauthorized_rmm_detected": false,
+            "proxy_rtt_mismatch_ms": 10,
+            "shipping_address_cluster_flag": false
+        },
+        "webauthn_l3": {
+            "present": false,
+            "backup_eligible": null,
+            "backup_state": null,
+            "user_verified": null,
+            "origin": null,
+            "target": null,
+            "action_hash": null,
+            "authenticator_aaguid": null
+        },
+        "retention": {
+            "max_days": 1095,
+            "destruction_trigger": "earlier_of_purpose_satisfied_or_3yr",
+            "scheduled_purge_at": "2029-12-04T19:00:00Z"
+        },
+        "legal_guardrails": {
+            "automated_sole_basis_rejection": false,
+            "continuous_webcam_recording": false,
+            "keystroke_logging": false
+        },
+        "outcome": {
+            "decision": "verified",
+            "human_reviewer_pseudonym": null,
+            "reviewed_at": null,
+            "rationale_code": "pass",
+            "appeal_channel": {"available": false, "contact_uri": null, "window_days": null}
+        },
+        "signature_set": [{
+            "alg": "Ed25519",
+            "key_id": "kms://acme/ed",
+            "signed_at": "2026-12-05T19:00:01Z",
+            "sig_b64": "QUFBQUFBQUFBQUFBQUFBQQ=="
+        }]
+    });
+    std::fs::write(&advr_path, serde_json::to_vec(&advr).unwrap()).unwrap();
+    assert!(
+        run(&["verify-advr", advr_path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    advr["biometric_data_inline"] = json!(true);
+    std::fs::write(&advr_path, serde_json::to_vec(&advr).unwrap()).unwrap();
+    assert!(
+        !run(&["verify-advr", advr_path.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // 5. verify-ear (valid live ES256 composite JWT + wrong nonce rejected)
+    let sk = P256SigningKey::from_bytes(&[12u8; 32].into()).unwrap();
+    let (jwk, _) = p256_vk_to_jwk(sk.verifying_key());
+    let jwk_path = tmp.join("trustee.jwk.json");
+    std::fs::write(&jwk_path, serde_json::to_vec(&jwk).unwrap()).unwrap();
+    let now_s = aegis_core::now_epoch_s();
+    let nonce = "9c2e8b1a7f4d6035a2b81c4e9d0f3a72";
+    let ear_payload = json!({
+      "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
+      "iss": "CoCo-Attestation-Service",
+      "iat": now_s - 5,
+      "exp": now_s + 240,
+      "ear_verifier_id": {"developer": "https://confidentialcontainers.org", "build": "0.23.0"},
+      "ear_status": "affirming",
+      "submods": {
+        "cpu0": {
+          "ear_status": "affirming",
+          "ear_trustworthiness_vector": {
+            "instance-identity": 2, "configuration": 2, "executables": 3, "file-system": 2,
+            "hardware": 2, "runtime-opaque": 2, "storage-opaque": 2, "sourced-data": 0
+          },
+          "ear_appraisal_policy_ids": ["policy:tdx:v1"],
+          "ear_attester_claims": {
+            "tee_type": "tdx",
+            "report_data": "sha256:b8664843aeb84be08610495f5e78e93fe4b6238094a2058b0f807e34f7cd94c5",
+            "runtime_data": {"challenge_nonce": nonce}
+          },
+          "ear_verifier_claims": {"tcb_status": "UpToDate", "advisory_ids": []}
+        },
+        "gpu0": {
+          "ear_status": "affirming",
+          "ear_trustworthiness_vector": {
+            "instance-identity": 2, "configuration": 2, "executables": 2, "file-system": 0,
+            "hardware": 2, "runtime-opaque": 2, "storage-opaque": 0, "sourced-data": 0
+          },
+          "ear_appraisal_policy_ids": ["policy:nvidia:v1"],
+          "ear_attester_claims": {"gpu_arch": "HOPPER", "spdm_nonce": nonce, "rim_matched": true},
+          "ear_verifier_claims": {"ocsp_status": "good", "sdk_version": "2026.11.23"}
+        }
+      }
+    });
+    let ear_jwt = sign_es256_jwt(&sk, "trustee-cli", &ear_payload, None).unwrap();
+    let now_str = now_s.to_string();
+    let ear_ok = run(&[
+        "verify-ear",
+        "--jwt",
+        &ear_jwt,
+        "--kid",
+        "trustee-cli",
+        "--jwk-path",
+        jwk_path.to_str().unwrap(),
+        "--nonce",
+        nonce,
+        "--now-epoch-s",
+        &now_str,
+    ]);
+    assert!(
+        ear_ok.status.success(),
+        "verify-ear failed: {}",
+        String::from_utf8_lossy(&ear_ok.stderr)
+    );
+    assert!(
+        !run(&[
+            "verify-ear",
+            "--jwt",
+            &ear_jwt,
+            "--kid",
+            "trustee-cli",
+            "--jwk-path",
+            jwk_path.to_str().unwrap(),
+            "--nonce",
+            "wrong-nonce",
+            "--now-epoch-s",
+            &now_str,
+        ])
+        .status
+        .success()
+    );
+
+    // 6. validate-roe (valid admitted + ot-critical rejected)
+    let mut job = ValidationJob {
+        job_id: "val-cli-01".into(),
+        tenant_id: "tenant-acme".into(),
+        engine_adapter: "atomic-red-team/v1".into(),
+        mode: ValidationMode::FixAndProve,
+        blind: false,
+        virtual_patch_ref: Some(VirtualPatchRef {
+            patch_id: "vp-1".into(),
+            phase: VirtualPatchPhase::PostPatch,
+        }),
+        target_allowlist: TargetAllowlist {
+            cidrs: vec!["10.42.16.0/24".into()],
+            asset_rings: vec![AssetRing::Dev],
+        },
+        hard_deny: HardDenySpec {
+            asset_rings: vec![AssetRing::OtCritical],
+            purdue_levels: vec![
+                aegis_core::PurdueLevel::L0,
+                aegis_core::PurdueLevel::L1,
+                aegis_core::PurdueLevel::L2,
+            ],
+            block_cloud_imds: true,
+            allow_third_party_egress: false,
+        },
+        roe_envelope: RoeEnvelope {
+            technique_scope: vec!["CVE-2026-1234-probe".into()],
+            allow_persistence: false,
+            allow_data_exfiltration: false,
+            max_steps: 20,
+            max_requests_per_sec: 5,
+            max_llm_tokens: 50_000,
+        },
+        ttl_seconds: 600,
+        spiffe_id: "spiffe://acme.internal/validation/tenant-acme/val-cli-01".into(),
+        wimse_chain_digest: Digest::compute(DigestAlgorithm::Sha256, b"chain"),
+        approver_webauthn_assertions: vec![],
+    };
+    let ah = job.canonical_action_hash().unwrap();
+    job.approver_webauthn_assertions.push(WebAuthnAssertion {
+        approver_id: "alice".into(),
+        backup_eligible: false,
+        backup_state: false,
+        user_verified: true,
+        origin: "https://console.acme.internal".into(),
+        target: "tenant-acme".into(),
+        action_hash: ah,
+        signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".into(),
+    });
+    let job_path = tmp.join("job.json");
+    std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
+    assert!(
+        run(&["validate-roe", job_path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    job.target_allowlist.asset_rings.push(AssetRing::OtCritical);
+    std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
+    assert!(
+        !run(&["validate-roe", job_path.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // 7. scan-email, replay, cbom-mosca, wizard
+    let eml_path = tmp.join("phish.eml");
+    std::fs::write(
+        &eml_path,
+        "From: ceo@acme.internal\r\nReply-To: thief@evil.example\r\nSubject: URGENT wire transfer\r\nAuthentication-Results: mx.acme; dmarc=fail\r\n\r\nApprove immediately: https://microsoft.com/devicelogin\r\n",
+    )
+    .unwrap();
+    let eml_out = run(&["scan-email", eml_path.to_str().unwrap()]);
+    assert!(eml_out.status.success());
+    let eml_json: Value = serde_json::from_slice(&eml_out.stdout).unwrap();
+    assert_eq!(eml_json["action"], "quarantine");
+
+    let replay_out = run(&[
+        "replay",
+        root.join("data/sample_ocsf_24h.ndjson").to_str().unwrap(),
+        "--contains",
+        "mutated sqli",
+        "--class-uid",
+        "4002",
+    ]);
+    assert!(replay_out.status.success());
+
+    let cbom_out = run(&[
+        "cbom-mosca",
+        root.join("data/sample_cbom_feeds.json").to_str().unwrap(),
+        "--export-cyclonedx",
+    ]);
+    assert!(cbom_out.status.success());
+    let cbom_json: Value = serde_json::from_slice(&cbom_out.stdout).unwrap();
+    assert_eq!(cbom_json["specVersion"], "1.7");
+
+    let wiz_out = run(&[
+        "wizard",
+        "--industry",
+        "healthcare",
+        "--cloud",
+        "m365",
+        "--comfort",
+        "safe-autopilot",
+    ]);
+    assert!(wiz_out.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

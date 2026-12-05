@@ -417,11 +417,16 @@ pub struct WebAuthnAssertion {
 
 impl WebAuthnAssertion {
     pub fn is_valid_for(&self, expected_action_hash: &Digest) -> bool {
+        let valid_origin = self
+            .origin
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+            && !self.origin.chars().any(char::is_whitespace);
         !self.approver_id.trim().is_empty()
             && !self.backup_eligible
             && !self.backup_state
             && self.user_verified
-            && self.origin.starts_with("https://")
+            && valid_origin
             && !self.target.trim().is_empty()
             && &self.action_hash == expected_action_hash
             && decode_strict_base64(&self.signature_b64).is_ok()
@@ -429,6 +434,7 @@ impl WebAuthnAssertion {
 }
 
 /// Verifies `>= required` distinct approvers signed `expected_action_hash` with `BE=0, BS=0, UV=true`.
+/// Normalizes `approver_id` via trim + ASCII lowercase so `"alice"` and `" Alice "` cannot spoof quorum.
 pub fn verify_webauthn_quorum(
     assertions: &[WebAuthnAssertion],
     expected_action_hash: &Digest,
@@ -437,7 +443,7 @@ pub fn verify_webauthn_quorum(
     let mut distinct = BTreeSet::new();
     for assertion in assertions {
         if assertion.is_valid_for(expected_action_hash) {
-            distinct.insert(assertion.approver_id.clone());
+            distinct.insert(assertion.approver_id.trim().to_ascii_lowercase());
         }
     }
     if distinct.len() < required {
@@ -887,6 +893,20 @@ mod tests {
             jcs_canonical_bytes_no_floats(&bad_whole_float),
             Err(CoreError::FloatingPointForbidden { .. })
         ));
+
+        // RFC 8785 §3.2.3: UTF-16 code unit ordering places U+1F600 (0xD83D 0xDE00) BEFORE U+FB33 (0xFB33),
+        // opposite of raw UTF-8 byte order (0xF0 > 0xEF).
+        let utf16_obj = json!({
+            "\u{FB33}": 1,
+            "\u{1F600}": 2,
+            "\u{00E9}": 3,
+            "\u{000D}": 4
+        });
+        let canon = String::from_utf8(jcs_canonical_bytes_no_floats(&utf16_obj).unwrap()).unwrap();
+        assert_eq!(
+            canon,
+            "{\"\\r\":4,\"\u{00E9}\":3,\"\u{1F600}\":2,\"\u{FB33}\":1}"
+        );
     }
 
     #[test]
@@ -1071,11 +1091,24 @@ mod tests {
             action_hash: action_hash.clone(),
             signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".to_string(),
         };
-        // Duplicate same approver rejected
+        // Duplicate same approver (including whitespace/case variants) rejected
         assert!(
             ks.recover_tenant_halt_l3(&[a1.clone(), a1.clone()], &action_hash)
                 .is_err()
         );
+        let mut a1_spoof = a1.clone();
+        a1_spoof.approver_id = " Alice ".to_string();
+        assert!(
+            ks.recover_tenant_halt_l3(&[a1.clone(), a1_spoof], &action_hash)
+                .is_err()
+        );
+        // Invalid HTTPS origin (empty host or whitespace) rejected
+        let mut bad_origin = a1.clone();
+        bad_origin.approver_id = "carol".to_string();
+        bad_origin.origin = "https://".to_string();
+        assert!(!bad_origin.is_valid_for(&action_hash));
+        bad_origin.origin = "https://console.acme.internal evil".to_string();
+        assert!(!bad_origin.is_valid_for(&action_hash));
         // Second approver with BE=1 rejected
         let mut a2 = a1.clone();
         a2.approver_id = "bob".to_string();

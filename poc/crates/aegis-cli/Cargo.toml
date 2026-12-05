@@ -26,10 +26,10 @@ aegis-tee.workspace = true
 aegis-ux.workspace = true
 aegis-validation.workspace = true
 clap.workspace = true
-p256.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 base64.workspace = true
+p256.workspace = true
 tokio.workspace = true

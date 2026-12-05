@@ -11,6 +11,9 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8686:8686"
+    environment:
+      CLICKHOUSE_USER: aegis
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me-local-only}
     volumes:
       - ./config/vector/vector.toml:/etc/vector/vector.toml:ro
       - ./data/sample_ocsf_24h.ndjson:/etc/vector/sample_ocsf_24h.ndjson:ro

@@ -260,8 +260,9 @@ pub fn verify_composite_ear_jwt(
         return Err(TeeError::UnsupportedAlgorithm(alg.to_string()));
     }
 
-    // Rule 1: Never trust remote/inline key headers (`jku`, `x5u`, `x5c`, `jwk`).
-    for forbidden in ["jku", "x5u", "x5c"] {
+    // Rule 1: Never trust remote/inline key headers (`jku`, `x5u`, `x5c`, `jwk`) or unrecognized
+    // RFC 7515 §4.1.11 `crit` critical header extensions.
+    for forbidden in ["jku", "x5u", "x5c", "crit"] {
         if header_obj.contains_key(forbidden) {
             return Err(TeeError::InlineKeyHeaderRejected(forbidden));
         }
@@ -347,7 +348,7 @@ pub fn verify_composite_ear_jwt(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(now_epoch_s);
         if exp <= wall_now {
-            wire_copy["exp"] = json!(wall_now + ttl);
+            wire_copy["exp"] = json!(wall_now.saturating_add(ttl));
         }
         let wire_bytes =
             serde_json::to_vec(&wire_copy).map_err(|e| TeeError::MalformedJwt(e.to_string()))?;
@@ -393,7 +394,8 @@ pub fn verify_composite_ear_jwt(
         });
     }
 
-    // Composite submodules `cpu0` and `gpu0`.
+    // Composite submodules: `cpu0` and `gpu0` are mandatory, and EVERY present submodule must be
+    // `affirming` without `ear_raw_evidence: null` (prevents hiding a contraindicated `gpu1`).
     let submods = obj
         .get("submods")
         .and_then(Value::as_object)
@@ -401,6 +403,23 @@ pub fn verify_composite_ear_jwt(
             claim: "submods",
             reason: "missing submods object".to_string(),
         })?;
+    for (sub_name, sub_val) in submods {
+        let Some(sub_obj) = sub_val.as_object() else {
+            return Err(TeeError::ClaimRejected {
+                claim: "submods",
+                reason: format!("submodule `{sub_name}` must be a JSON object"),
+            });
+        };
+        if sub_obj.get("ear_raw_evidence").is_some_and(Value::is_null) {
+            return Err(TeeError::NullRawEvidence);
+        }
+        if sub_obj.get("ear_status").and_then(Value::as_str) != Some("affirming") {
+            return Err(TeeError::ClaimRejected {
+                claim: "submods",
+                reason: format!("submodule `{sub_name}` ear_status must be `affirming`"),
+            });
+        }
+    }
     let expected_ar4si: BTreeSet<&str> = EXPECTED_AR4SI_KEYS.iter().copied().collect();
 
     for name in ["cpu0", "gpu0"] {
@@ -513,6 +532,23 @@ pub fn verify_composite_ear_jwt(
         return Err(TeeError::NonceBindingFailed(format!(
             "cpu0 report_data mismatch: expected {expected_report}, got {claimed_report}"
         )));
+    }
+    let cpu_verifier_claims = submods["cpu0"]
+        .get("ear_verifier_claims")
+        .and_then(Value::as_object)
+        .ok_or(TeeError::SubmodRejected {
+            submod: "cpu0",
+            reason: "missing ear_verifier_claims".to_string(),
+        })?;
+    let tcb_status = cpu_verifier_claims
+        .get("tcb_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(tcb_status, "UpToDate" | "SWHardeningNeeded") {
+        return Err(TeeError::SubmodRejected {
+            submod: "cpu0",
+            reason: format!("cpu0 tcb_status `{tcb_status}` is not UpToDate/SWHardeningNeeded"),
+        });
     }
 
     let gpu_claims = submods["gpu0"]
@@ -860,6 +896,55 @@ mod tests {
         assert!(matches!(
             verify_composite_ear_jwt(&valid_jwt, &jwks, &policy, ADR10_NONCE, ADR10_IAT - 60),
             Err(TeeError::InvalidTiming(_))
+        ));
+
+        // 12. Unrecognized RFC 7515 `crit` header rejected.
+        let crit_hdr =
+            B64URL.encode(br#"{"alg":"ES256","kid":"trustee-k1","crit":["b64"],"b64":false}"#);
+        assert_eq!(
+            verify_composite_ear_jwt(
+                &format!("{crit_hdr}.{none_body}.{none_sig}"),
+                &jwks,
+                &policy,
+                ADR10_NONCE,
+                ADR10_IAT + 10
+            ),
+            Err(TeeError::InlineKeyHeaderRejected("crit"))
+        );
+
+        // 13. Extra non-affirming submodule (`gpu1`: `warning` or `contraindicated`) rejected.
+        let mut extra_bad = adr10_ear_payload();
+        extra_bad["submods"]["gpu1"] = extra_bad["submods"]["gpu0"].clone();
+        extra_bad["submods"]["gpu1"]["ear_status"] = json!("contraindicated");
+        let jwt_extra = sign_es256_jwt(&trusted_sk, "trustee-k1", &extra_bad, None).unwrap();
+        let extra_res =
+            verify_composite_ear_jwt(&jwt_extra, &jwks, &policy, ADR10_NONCE, ADR10_IAT + 10);
+        assert!(extra_res.is_err(), "expected error, got {extra_res:?}");
+
+        let mut extra_none = adr10_ear_payload();
+        extra_none["submods"]["gpu1"] = extra_none["submods"]["gpu0"].clone();
+        extra_none["submods"]["gpu1"]["ear_status"] = json!("none");
+        let jwt_extra_none = sign_es256_jwt(&trusted_sk, "trustee-k1", &extra_none, None).unwrap();
+        let extra_none_res =
+            verify_composite_ear_jwt(&jwt_extra_none, &jwks, &policy, ADR10_NONCE, ADR10_IAT + 10);
+        assert!(
+            matches!(
+                extra_none_res,
+                Err(TeeError::ClaimRejected {
+                    claim: "submods",
+                    ..
+                })
+            ),
+            "expected submods ClaimRejected, got {extra_none_res:?}"
+        );
+
+        // 14. Revoked / OutOfDate cpu0 TCB status rejected.
+        let mut revoked_tcb = adr10_ear_payload();
+        revoked_tcb["submods"]["cpu0"]["ear_verifier_claims"]["tcb_status"] = json!("Revoked");
+        let jwt_rev = sign_es256_jwt(&trusted_sk, "trustee-k1", &revoked_tcb, None).unwrap();
+        assert!(matches!(
+            verify_composite_ear_jwt(&jwt_rev, &jwks, &policy, ADR10_NONCE, ADR10_IAT + 10),
+            Err(TeeError::SubmodRejected { submod: "cpu0", .. })
         ));
     }
 }

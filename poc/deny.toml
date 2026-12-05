@@ -12,25 +12,39 @@ ignore = []
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# ADR 0001 / ADR 0009 permissive open-core license allowlist, plus strictly permissive
-# transitive dependencies verified via `cargo metadata --locked`:
-#   - Unicode-3.0: ICU/IDNA Unicode data tables
-#   - Zlib: `foldhash` (pulled by `hashbrown`)
-#   - BlueOak-1.0.0: `minicbor*` (pulled by `veraison/rust-ear v0.6.0` -> `cmw`)
+# ADR 0001 / ADR 0009 permissive open-core license allowlist.
+# Narrowly scoped transitive permissive exceptions are declared via `[[licenses.exceptions]]` below:
+#   - `BlueOak-1.0.0`: `minicbor*` only (pulled by `veraison/rust-ear v0.6.0` -> `cmw`)
+#   - `Zlib`: `foldhash` only (pulled by `hashbrown`)
+#   - `Unicode-3.0`: ICU/IDNA Unicode data tables (`icu_*`, `unicode-ident`)
 # Zero AGPL/GPL/LGPL-only/SSPL/ELv2/BSL-only/CDDL/FoxIO crates exist in Cargo.lock.
 allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "BlueOak-1.0.0",
     "ISC",
     "MIT",
     "MIT-0",
     "MPL-2.0",
     "OpenSSL",
     "Unicode-3.0",
-    "Zlib",
 ]
+
+[[licenses.exceptions]]
+name = "foldhash"
+allow = ["Zlib"]
+
+[[licenses.exceptions]]
+name = "minicbor"
+allow = ["BlueOak-1.0.0"]
+
+[[licenses.exceptions]]
+name = "minicbor-derive"
+allow = ["BlueOak-1.0.0"]
+
+[[licenses.exceptions]]
+name = "minicbor-serde"
+allow = ["BlueOak-1.0.0"]
 
 # Reference template per ADR 0009 Section 4 when Phase 2 links temporalio/sdk-rust v1.3.0:
 # All 9 published temporalio-* crates report non-standard crates.io license metadata

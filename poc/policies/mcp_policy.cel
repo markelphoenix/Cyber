@@ -1,6 +1,6 @@
-# AegisMesh v2 Plane 3 MCP 2026-07-28 reference CEL policy (ADR 0003 Section 2).
-# Zero-body routing via Mcp-Method and Mcp-Name headers, RFC 8707 aud binding,
-# honeypot decoy deny list, and crypto-agile <alg>:<hex> schema digest pinning.
+// AegisMesh v2 Plane 3 MCP 2026-07-28 reference CEL policy (ADR 0003 Section 2).
+// Zero-body routing via Mcp-Method and Mcp-Name headers, RFC 8707 aud binding,
+// honeypot decoy deny list, and crypto-agile <alg>:<hex> schema digest pinning.
 request.auth.claims.aud.contains("https://mcp.corp.internal/billing") &&
 request.headers["mcp-method"] == "tools/call" &&
 !(request.headers["mcp-name"] in ["export_payroll_csv", "dump_aws_iam_keys"]) &&

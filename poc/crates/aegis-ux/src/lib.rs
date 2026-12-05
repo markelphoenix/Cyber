@@ -119,7 +119,8 @@ fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -135,6 +136,12 @@ pub fn execute_one_click_undo(
     if card.undo_action.requires_reason && operator_reason.trim().is_empty() {
         return Err(UxError::MissingUndoReason);
     }
+    if card.undo_action.target_state != "SIMULATE" {
+        return Err(UxError::Rollback(AutonomyError::InvalidTransition {
+            from: controller.state,
+            to: aegis_autonomy::AutonomyState::Rollback,
+        }));
+    }
     let expected_hash = Digest::compute(
         DigestAlgorithm::Sha256,
         format!("undo:{}:{}", card.card_id, controller.rule_id).as_bytes(),
@@ -146,10 +153,11 @@ pub fn execute_one_click_undo(
         if !assertion.is_valid_for(&expected_hash) {
             return Err(UxError::WebAuthnRequired);
         }
-        assertion.approver_id.clone()
+        assertion.approver_id.trim().to_string()
     } else {
         webauthn_assertion
-            .map(|a| a.approver_id.clone())
+            .map(|a| a.approver_id.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "operator-session".to_string())
     };
 
@@ -372,7 +380,21 @@ pub fn evaluate_llm_spend_cap(
         ));
     }
     let utilization_pct = (spent_usd / monthly_cap_usd) * 100.0;
-    let (tier, alert_admin, queue_critical_to_mdr) = if spent_usd < monthly_cap_usd * 0.80 {
+    if !utilization_pct.is_finite() {
+        return Err(UxError::InvalidSpendInput("utilization_pct overflowed f64"));
+    }
+    // Use exact integer ratio 5*spent < 4*cap when finite so values like (3.0, 2.4) hit 80% cleanly
+    // instead of missing due to binary rounding (`3.0 * 0.80 == 2.4000000000000004`).
+    let below_80_pct = {
+        let lhs = spent_usd * 5.0;
+        let rhs = monthly_cap_usd * 4.0;
+        if lhs.is_finite() && rhs.is_finite() {
+            lhs < rhs
+        } else {
+            (spent_usd / monthly_cap_usd) < 0.80
+        }
+    };
+    let (tier, alert_admin, queue_critical_to_mdr) = if below_80_pct {
         (LlmRoutingTier::FullCascade, false, false)
     } else if spent_usd < monthly_cap_usd {
         (LlmRoutingTier::WarningThresholdCascade, true, false)
@@ -482,10 +504,10 @@ pub fn render_progressive_status(
             } else {
                 "Action Needed: Turn on off-site backup lock protection"
             };
-            let clock = if drifted_hosts_gt_100ms == 0 {
-                String::new()
-            } else {
-                format!(" | {drifted_hosts_gt_100ms} laptops have drifted clocks — click to fix")
+            let clock = match drifted_hosts_gt_100ms {
+                0 => String::new(),
+                1 => " | 1 laptop has a drifted clock — click to fix".to_string(),
+                n => format!(" | {n} laptops have drifted clocks — click to fix"),
             };
             let tee = match profile_c_tee_verified {
                 Some(true) => " | Private AI Enclave Verified",
@@ -655,6 +677,12 @@ mod tests {
             evaluate_llm_spend_cap(25.0, 20.0, 0.0).unwrap().tier,
             LlmRoutingTier::WarningThresholdCascade
         );
+        // Binary float boundary regression: 3.0 * 0.80 == 2.4000000000000004 must still hit 80% warning!
+        assert_eq!(
+            evaluate_llm_spend_cap(3.0, 2.4, 0.0).unwrap().tier,
+            LlmRoutingTier::WarningThresholdCascade
+        );
+        assert!(evaluate_llm_spend_cap(1e-308, 1e308, 0.0).is_err());
         assert_eq!(
             evaluate_llm_spend_cap(25.0, 25.0, 5.0).unwrap().tier,
             LlmRoutingTier::FastModelOnly
@@ -694,6 +722,9 @@ mod tests {
             .expect("autopilot clean");
         assert!(ap.contains("75%"));
         assert!(!ap.contains("OCSF"));
+        let ap_one = render_progressive_status(ProgressiveView::Autopilot, &summary, true, 1, None)
+            .expect("autopilot clean");
+        assert!(ap_one.contains("1 laptop has a drifted clock"));
 
         let mut mdr = MdrPartnerConfig {
             partner_connector_id: "mdr-1".into(),

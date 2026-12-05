@@ -420,6 +420,18 @@ def test_track_b_license_boundaries_unsafe_forbid_configs_and_ci_sha_pins() -> N
             assert not stripped.endswith(":latest"), f"Mutable :latest image tag forbidden: {stripped}"
     assert "rustfs/rustfs:1.0.7" in compose
 
+    # 4b. CEL policy syntax hygiene: CEL uses `//` comments, never `#`.
+    cel_text = (REPO_ROOT / "poc/policies/mcp_policy.cel").read_text(encoding="utf-8")
+    hash_comments = [ln for ln in cel_text.splitlines() if ln.lstrip().startswith("#")]
+    assert not hash_comments, f"Invalid `#` comments in CEL policy (use `//`): {hash_comments}"
+
+    # 4c. Vector 0.44+ config hygiene: http_server uses `decoding.codec`, no duplicate verbose route.
+    vec_toml = tomllib.loads((REPO_ROOT / "poc/config/vector/vector.toml").read_text(encoding="utf-8"))
+    http_src = vec_toml["sources"]["ocsf_http_ingest"]
+    assert "encoding" not in http_src, "Vector http_server deprecated `encoding`; use `decoding.codec`"
+    assert http_src["decoding"]["codec"] == "json"
+    assert vec_toml["sinks"]["clickhouse_verbose"]["inputs"] == ["route_priority._unmatched"]
+
     # 5. Statime crates.io collision guard (ADR 0010 Box 5) & deny.toml allowlist.
     deny = tomllib.loads((REPO_ROOT / "poc/deny.toml").read_text(encoding="utf-8"))
     for lic in ("Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "MPL-2.0", "OpenSSL"):

@@ -179,7 +179,7 @@ fn secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?s)(?:-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----.*?-----END [A-Z0-9 ]+ PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})",
+            r"(?s)(?:-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----.*?-----END [A-Z0-9 ]+ PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]{20,})",
         )
         .expect("valid secret regex")
     })
@@ -322,8 +322,15 @@ pub enum LlmVerdict {
 }
 
 /// Regex-validated bounded asset identifier (prevents shell/SQL/path interpolation).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidatedAssetId(String);
+
+impl<'de> Deserialize<'de> for ValidatedAssetId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ValidatedAssetId {
     pub fn parse(raw: &str) -> Result<Self, CamelError> {
@@ -509,9 +516,13 @@ impl PrivilegedPlanner {
                 }
                 // Anti-suppression invariant: semantic-slot poisoning of Q-LLM can NEVER
                 // silently close CRITICAL, CISA KEV, or Honeypot alerts.
+                // Never auto-close via binary allowlist when honeypot or injection markers fired.
+                let is_any_honeypot =
+                    envelope.is_honeypot || extraction.category == ThreatCategory::HoneypotContact;
                 if let Some(ref bin_digest) = envelope.binary_sha256
                     && evidence.signed_binary_allowlist.contains(bin_digest)
-                    && !envelope.is_honeypot
+                    && !is_any_honeypot
+                    && !extraction.injection_markers_seen
                 {
                     return TriageDisposition::ClosedByDeterministicAllowlist {
                         matched_digest: bin_digest.clone(),
@@ -535,17 +546,21 @@ impl PrivilegedPlanner {
                 reason: format!("triage_escalated_{:?}", extraction.category),
             },
             LlmVerdict::TruePositiveContain => {
-                let tool = match extraction.category {
-                    ThreatCategory::HoneypotContact => {
-                        Trusted::from_signed_playbook("pause_agent_l1".to_string())
+                let tool = if envelope.is_honeypot {
+                    Trusted::from_signed_playbook("pause_agent_l1".to_string())
+                } else {
+                    match extraction.category {
+                        ThreatCategory::HoneypotContact => {
+                            Trusted::from_signed_playbook("pause_agent_l1".to_string())
+                        }
+                        ThreatCategory::CredentialExfil => {
+                            Trusted::from_signed_playbook("revoke_oauth_sessions".to_string())
+                        }
+                        ThreatCategory::MalwareExecution => {
+                            Trusted::from_signed_playbook("quarantine_endpoint_tier_a".to_string())
+                        }
+                        _ => Trusted::from_signed_playbook("open_action_card".to_string()),
                     }
-                    ThreatCategory::CredentialExfil => {
-                        Trusted::from_signed_playbook("revoke_oauth_sessions".to_string())
-                    }
-                    ThreatCategory::MalwareExecution => {
-                        Trusted::from_signed_playbook("quarantine_endpoint_tier_a".to_string())
-                    }
-                    _ => Trusted::from_signed_playbook("open_action_card".to_string()),
                 };
                 let mut args = vec![("alert_id".to_string(), envelope.alert_id.clone())];
                 if let Some(ref asset) = extraction.asset_id {
@@ -668,6 +683,20 @@ mod tests {
             TriageDisposition::HoldOpenForHuman { .. }
         ));
 
+        // Injection markers or HoneypotContact extraction MUST NOT be closed by binary allowlist!
+        let mut injected_ext = extraction.clone();
+        injected_ext.injection_markers_seen = true;
+        assert!(matches!(
+            planner.decide(&crit_with_hash, &injected_ext, &ev),
+            TriageDisposition::HoldOpenForHuman { .. }
+        ));
+        let mut honey_cat_ext = extraction.clone();
+        honey_cat_ext.category = ThreatCategory::HoneypotContact;
+        assert!(matches!(
+            planner.decide(&crit_with_hash, &honey_cat_ext, &ev),
+            TriageDisposition::HoldOpenForHuman { .. }
+        ));
+
         // Human analyst sign-off closes honeypot with audit pseudonym
         ev.human_reviewer =
             Some(KeyedPseudonym::hmac_sha256(b"key", b"analyst@acme.internal").expect("pseudonym"));
@@ -681,7 +710,7 @@ mod tests {
     fn pii_tokenizer_strips_raw_secrets_and_emails_before_qllm() {
         let mut tok = TicketPiiTokenizer::new();
         let raw = Tainted::untrusted_telemetry(
-            "User alice@acme.com SSN 123-45-6789 leaked AKIAIOSFODNN7EXAMPLE and sk-1234567890abcdefghij"
+            "User alice@acme.com SSN 123-45-6789 leaked AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE gho_1234567890abcdefghijkl xoxb-1234567890-abcdef123456 eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue12345 and sk-1234567890abcdefghij"
                 .to_string(),
         );
         let masked = tok.tokenize(&raw);
@@ -689,6 +718,10 @@ mod tests {
         assert!(!inner.contains("alice@acme.com"));
         assert!(!inner.contains("123-45-6789"));
         assert!(!inner.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!inner.contains("ASIAIOSFODNN7EXAMPLE"));
+        assert!(!inner.contains("gho_1234567890abcdefghijkl"));
+        assert!(!inner.contains("xoxb-1234567890-abcdef123456"));
+        assert!(!inner.contains("eyJhbGciOiJFUzI1NiJ9"));
         assert!(!inner.contains("sk-1234567890abcdefghij"));
         assert!(inner.contains("<EMAIL_01>"));
         assert!(inner.contains("<SSN_01>"));
@@ -722,6 +755,9 @@ mod tests {
         assert!(ValidatedAssetId::parse("srv;rm -rf /").is_err());
         assert!(ValidatedAssetId::parse("../etc/passwd").is_err());
         assert!(ValidatedAssetId::parse("srv-01\n").is_err());
+        // Deserializing malicious JSON cannot bypass ValidatedAssetId::parse
+        assert!(serde_json::from_str::<ValidatedAssetId>("\"srv;rm -rf /\"").is_err());
+        assert!(serde_json::from_str::<ValidatedAssetId>("\"srv-web-01\"").is_ok());
     }
 
     #[test]

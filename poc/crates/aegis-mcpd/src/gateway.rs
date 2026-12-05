@@ -14,6 +14,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,29 +219,48 @@ pub fn evaluate_http_mcp(
         .filter(|s| !s.is_empty())
         .ok_or(GatewayError::MissingHeader("Mcp-Name"))?;
 
-    // Check optional JSON-RPC body consistency against routing headers (blocks header smuggling).
+    // Check optional JSON-RPC body consistency against routing headers (blocks batch & header smuggling).
     if let Some(body) = req.body {
-        if let Some(bm) = body.get("method").and_then(Value::as_str)
-            && bm != mcp_method
-        {
+        if !body.is_object() {
+            return Err(GatewayError::HeaderBodyMismatch {
+                field: "body",
+                header_val: "object".to_string(),
+                body_val: "non-object".to_string(),
+            });
+        }
+        let Some(bm) = body.get("method").and_then(Value::as_str) else {
+            return Err(GatewayError::HeaderBodyMismatch {
+                field: "method",
+                header_val: mcp_method.to_string(),
+                body_val: "<missing-or-non-string>".to_string(),
+            });
+        };
+        if bm != mcp_method {
             return Err(GatewayError::HeaderBodyMismatch {
                 field: "method",
                 header_val: mcp_method.to_string(),
                 body_val: bm.to_string(),
             });
         }
-        if mcp_method == "tools/call"
-            && let Some(bn) = body
+        if mcp_method == "tools/call" {
+            let Some(bn) = body
                 .get("params")
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
-            && bn != mcp_name
-        {
-            return Err(GatewayError::HeaderBodyMismatch {
-                field: "params.name",
-                header_val: mcp_name.to_string(),
-                body_val: bn.to_string(),
-            });
+            else {
+                return Err(GatewayError::HeaderBodyMismatch {
+                    field: "params.name",
+                    header_val: mcp_name.to_string(),
+                    body_val: "<missing-or-non-string>".to_string(),
+                });
+            };
+            if bn != mcp_name {
+                return Err(GatewayError::HeaderBodyMismatch {
+                    field: "params.name",
+                    header_val: mcp_name.to_string(),
+                    body_val: bn.to_string(),
+                });
+            }
         }
     }
 
@@ -258,9 +281,9 @@ pub fn evaluate_http_mcp(
         });
     }
 
-    // Short-lived token window (<= 300 s, not expired).
-    let ttl = req.claims.exp - req.claims.iat;
-    if ttl <= 0 || ttl > MAX_DELEGATED_TOKEN_TTL_S {
+    // Short-lived token window (<= 300 s, not expired) — checked arithmetic prevents i64 overflow panic!
+    let ttl = i128::from(req.claims.exp) - i128::from(req.claims.iat);
+    if ttl <= 0 || ttl > i128::from(MAX_DELEGATED_TOKEN_TTL_S) {
         return Err(GatewayError::InvalidTokenWindow(format!(
             "ttl {ttl}s outside 1..={MAX_DELEGATED_TOKEN_TTL_S}s"
         )));
@@ -270,7 +293,7 @@ pub fn evaluate_http_mcp(
             "token expired".to_string(),
         ));
     }
-    if req.claims.iat > now_epoch_s + 5 {
+    if req.claims.iat > now_epoch_s.saturating_add(5) {
         return Err(GatewayError::InvalidTokenWindow(
             "token issued in the future".to_string(),
         ));
@@ -352,13 +375,23 @@ pub fn evaluate_http_mcp(
         ));
     }
 
-    // Zero token passthrough: strip caller Authorization, DPoP, and Cookie headers!
+    // Zero token passthrough: strip caller Authorization, DPoP, Cookie, internal auth claims,
+    // and normalize MCP routing headers so mixed-case duplicates cannot smuggle values downstream.
     let mut downstream_headers = BTreeMap::new();
     for (k, v) in &req.upstream_headers {
         let low = k.to_ascii_lowercase();
         if matches!(
             low.as_str(),
-            "authorization" | "dpop" | "cookie" | "proxy-authorization" | "x-api-key"
+            "authorization"
+                | "dpop"
+                | "cookie"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "x-verified-claims-json"
+                | "x-dpop-jkt"
+                | "mcp-method"
+                | "mcp-name"
+                | "x-aegis-agent-spiffe-id"
         ) {
             continue;
         }
@@ -387,36 +420,185 @@ pub struct CveFloorViolation {
     pub cve: &'static str,
 }
 
-pub fn check_mcp_cve_floor(package: &str, version: &str) -> Option<CveFloorViolation> {
-    let parsed = parse_semver_triple(version)?;
-    let (min, cve) = match package {
-        "mcp-remote" => ((0, 1, 16), "CVE-2025-6514"),
+fn monitored_cve_floor(package: &str) -> Option<((u32, u32, u32), &'static str)> {
+    match package.trim().to_ascii_lowercase().as_str() {
+        "mcp-remote" => Some(((0, 1, 16), "CVE-2025-6514")),
         "@modelcontextprotocol/inspector" | "mcp-inspector" => {
-            ((0, 16, 6), "CVE-2025-49596 / CVE-2025-58444")
+            Some(((0, 16, 6), "CVE-2025-49596 / CVE-2025-58444"))
         }
-        "litellm" => ((1, 84, 0), "CVE-2026-30623 / Mar-2026 PyPI poison"),
-        _ => return None,
-    };
-    if parsed < min {
-        Some(CveFloorViolation {
-            package: package.to_string(),
-            installed: parsed,
-            minimum: min,
-            cve,
-        })
-    } else {
-        None
+        "litellm" => Some(((1, 84, 0), "CVE-2026-30623 / Mar-2026 PyPI poison")),
+        _ => None,
     }
 }
 
-fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let base = trimmed.split(['-', '+']).next()?;
+/// Fail-closed CVE version floor check honoring SemVer 2.0 prereleases (`1.84.0-rc1 < 1.84.0`)
+/// and `major.minor` two-part strings (`1.82` -> `1.82.0`). Returns `Err` if a monitored package's
+/// version string cannot be parsed.
+pub fn check_mcp_cve_floor_strict(
+    package: &str,
+    version: &str,
+) -> Result<Option<CveFloorViolation>, String> {
+    let Some((min, cve)) = monitored_cve_floor(package) else {
+        return Ok(None);
+    };
+    let (parsed, is_prerelease) = parse_semver_floor(version).ok_or_else(|| {
+        format!("unparseable version `{version}` for monitored package `{package}`")
+    })?;
+    if parsed < min || (parsed == min && is_prerelease) {
+        Ok(Some(CveFloorViolation {
+            package: package.trim().to_string(),
+            installed: parsed,
+            minimum: min,
+            cve,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn check_mcp_cve_floor(package: &str, version: &str) -> Option<CveFloorViolation> {
+    check_mcp_cve_floor_strict(package, version).ok().flatten()
+}
+
+fn parse_semver_floor(raw: &str) -> Option<((u32, u32, u32), bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?;
+    let (base, is_prerelease) = match without_build.split_once('-') {
+        Some((b, pre)) if !pre.is_empty() => (b, true),
+        Some(_) => return None,
+        None => (without_build, false),
+    };
     let mut parts = base.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch))
+    let patch = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(((major, minor, patch), is_prerelease))
+}
+
+/// Parses an RFC 7517 P-256 EC public JWK object and computes its verifying key + RFC 7638 thumbprint.
+pub fn parse_p256_jwk_value(v: &Value) -> Result<(VerifyingKey, String), &'static str> {
+    if v.get("kty").and_then(Value::as_str) != Some("EC")
+        || v.get("crv").and_then(Value::as_str) != Some("P-256")
+    {
+        return Err("expected EC P-256 JWK");
+    }
+    let x_b64 = v.get("x").and_then(Value::as_str).ok_or("missing x")?;
+    let y_b64 = v.get("y").and_then(Value::as_str).ok_or("missing y")?;
+    let x = B64URL
+        .decode(x_b64.as_bytes())
+        .map_err(|_| "invalid x base64url")?;
+    let y = B64URL
+        .decode(y_b64.as_bytes())
+        .map_err(|_| "invalid y base64url")?;
+    if x.len() != 32 || y.len() != 32 {
+        return Err("P-256 coordinates must be 32 bytes");
+    }
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    sec1[1..33].copy_from_slice(&x);
+    sec1[33..65].copy_from_slice(&y);
+    let vk = VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| "invalid P-256 curve point")?;
+    // RFC 7638 §3.2 canonical JWK thumbprint for EC keys: lexicographic `crv,kty,x,y`.
+    let thumb_json = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#);
+    let digest = Digest::compute(DigestAlgorithm::Sha256, thumb_json.as_bytes());
+    let jkt = B64URL.encode(digest.raw_bytes());
+    Ok((vk, jkt))
+}
+
+fn verify_es256_access_jwt(
+    token: &str,
+    pinned_keys: &BTreeMap<String, VerifyingKey>,
+) -> Result<AuthClaims, &'static str> {
+    let mut parts = token.split('.');
+    let h_b64 = parts.next().ok_or("malformed jwt")?;
+    let p_b64 = parts.next().ok_or("malformed jwt")?;
+    let s_b64 = parts.next().ok_or("malformed jwt")?;
+    if parts.next().is_some() || h_b64.is_empty() || p_b64.is_empty() || s_b64.is_empty() {
+        return Err("malformed jwt");
+    }
+    let h_bytes = B64URL.decode(h_b64.as_bytes()).map_err(|_| "bad header")?;
+    let header: Value = serde_json::from_slice(&h_bytes).map_err(|_| "bad header json")?;
+    let h_obj = header.as_object().ok_or("bad header object")?;
+    if h_obj.get("alg").and_then(Value::as_str) != Some("ES256") {
+        return Err("only ES256 supported");
+    }
+    for bad in ["jku", "x5u", "x5c", "crit"] {
+        if h_obj.contains_key(bad) {
+            return Err("forbidden jws header");
+        }
+    }
+    let kid = h_obj
+        .get("kid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing kid")?;
+    let vk = pinned_keys.get(kid).ok_or("unknown kid")?;
+    let sig_bytes = B64URL
+        .decode(s_b64.as_bytes())
+        .map_err(|_| "bad signature encoding")?;
+    if sig_bytes.len() != 64 {
+        return Err("invalid ES256 signature");
+    }
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| "invalid ES256 signature")?;
+    let signing_input = format!("{h_b64}.{p_b64}");
+    vk.verify(signing_input.as_bytes(), &sig)
+        .map_err(|_| "invalid JWT signature")?;
+    let p_bytes = B64URL.decode(p_b64.as_bytes()).map_err(|_| "bad payload")?;
+    serde_json::from_slice::<AuthClaims>(&p_bytes).map_err(|_| "malformed JWT claims")
+}
+
+/// Verifies an RFC 9449 `DPoP` ES256 proof JWT and returns its RFC 7638 `jkt` thumbprint.
+fn verify_dpop_proof_jwt(proof: &str, now_epoch_s: i64) -> Result<String, &'static str> {
+    let mut parts = proof.split('.');
+    let h_b64 = parts.next().ok_or("malformed dpop")?;
+    let p_b64 = parts.next().ok_or("malformed dpop")?;
+    let s_b64 = parts.next().ok_or("malformed dpop")?;
+    if parts.next().is_some() || h_b64.is_empty() || p_b64.is_empty() || s_b64.is_empty() {
+        return Err("malformed dpop");
+    }
+    let h_bytes = B64URL
+        .decode(h_b64.as_bytes())
+        .map_err(|_| "bad dpop hdr")?;
+    let header: Value = serde_json::from_slice(&h_bytes).map_err(|_| "bad dpop hdr json")?;
+    let h_obj = header.as_object().ok_or("bad dpop hdr obj")?;
+    if h_obj.get("alg").and_then(Value::as_str) != Some("ES256")
+        || h_obj.get("typ").and_then(Value::as_str) != Some("dpop+jwt")
+    {
+        return Err("invalid dpop alg/typ");
+    }
+    let jwk = h_obj.get("jwk").ok_or("missing dpop jwk")?;
+    let (vk, jkt) = parse_p256_jwk_value(jwk)?;
+    let sig_bytes = B64URL
+        .decode(s_b64.as_bytes())
+        .map_err(|_| "bad dpop sig")?;
+    if sig_bytes.len() != 64 {
+        return Err("invalid dpop sig");
+    }
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| "invalid dpop sig")?;
+    let signing_input = format!("{h_b64}.{p_b64}");
+    vk.verify(signing_input.as_bytes(), &sig)
+        .map_err(|_| "dpop signature invalid")?;
+    let p_bytes = B64URL
+        .decode(p_b64.as_bytes())
+        .map_err(|_| "bad dpop body")?;
+    let payload: Value = serde_json::from_slice(&p_bytes).map_err(|_| "bad dpop json")?;
+    if payload.get("htm").and_then(Value::as_str) != Some("POST") {
+        return Err("dpop htm must be POST");
+    }
+    let iat = payload
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or("missing dpop iat")?;
+    if (i128::from(now_epoch_s) - i128::from(iat)).abs() > 60 {
+        return Err("dpop proof stale or future");
+    }
+    Ok(jkt)
 }
 
 /// Shared state for the runnable `axum` HTTP MCP policy endpoint.
@@ -424,6 +606,22 @@ fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
 pub struct GatewayServerState {
     pub policy: HttpGatewayPolicy,
     pub kill_switch: Mutex<KillSwitchState>,
+    /// Out-of-band pinned ES256 JWKS (`kid -> VerifyingKey`) for `Authorization: Bearer/DPoP <jwt>`.
+    pub pinned_jwt_keys: BTreeMap<String, VerifyingKey>,
+    /// Fail-closed default (`false`): rejects unsigned `x-verified-claims-json` unless explicitly
+    /// enabled behind an authenticated mTLS upstream `Agentgateway`.
+    pub allow_preverified_claims_header: bool,
+}
+
+impl GatewayServerState {
+    pub fn new_fail_closed(policy: HttpGatewayPolicy, kill_switch: KillSwitchState) -> Self {
+        Self {
+            policy,
+            kill_switch: Mutex::new(kill_switch),
+            pinned_jwt_keys: BTreeMap::new(),
+            allow_preverified_claims_header: false,
+        }
+    }
 }
 
 /// Builds an `axum::Router` implementing `POST /mcp` policy admission checks.
@@ -439,21 +637,64 @@ async fn handle_mcp_post(
     Json(body): Json<Value>,
 ) -> Response {
     let h_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    // POC header-supplied verified claims JSON (in production Agentgateway verifies JWT/mTLS first).
-    let Some(claims_json) = h_str("x-verified-claims-json") else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "missing verified auth claims"})),
-        )
-            .into_response();
-    };
-    let Ok(claims) = serde_json::from_str::<AuthClaims>(claims_json) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "malformed auth claims"})),
-        )
-            .into_response();
-    };
+    let now_s = aegis_core::now_epoch_s();
+
+    // Prefer cryptographic ES256 JWT verification via pinned JWKS; reject spoofable
+    // `x-verified-claims-json` unless `allow_preverified_claims_header` is explicitly enabled.
+    let (claims, verified_dpop_jkt): (AuthClaims, Option<String>) =
+        if !state.pinned_jwt_keys.is_empty() {
+            let Some(auth) = h_str("authorization") else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "missing Authorization token"})),
+                )
+                    .into_response();
+            };
+            let token = auth
+                .strip_prefix("DPoP ")
+                .or_else(|| auth.strip_prefix("Bearer "))
+                .unwrap_or("");
+            let claims = match verify_es256_access_jwt(token, &state.pinned_jwt_keys) {
+                Ok(c) => c,
+                Err(reason) => {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({"error": reason})))
+                        .into_response();
+                }
+            };
+            let dpop_jkt = match h_str("dpop") {
+                Some(proof) => match verify_dpop_proof_jwt(proof, now_s) {
+                    Ok(jkt) => Some(jkt),
+                    Err(reason) => {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": reason})))
+                            .into_response();
+                    }
+                },
+                None => None,
+            };
+            (claims, dpop_jkt)
+        } else if state.allow_preverified_claims_header {
+            let Some(claims_json) = h_str("x-verified-claims-json") else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "missing verified auth claims"})),
+                )
+                    .into_response();
+            };
+            let Ok(claims) = serde_json::from_str::<AuthClaims>(claims_json) else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "malformed auth claims"})),
+                )
+                    .into_response();
+            };
+            (claims, h_str("x-dpop-jkt").map(str::to_string))
+        } else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "no pinned JWT verification key configured (fail-closed)"})),
+            )
+                .into_response();
+        };
 
     let mut upstream_headers = BTreeMap::new();
     for (k, v) in &headers {
@@ -466,14 +707,16 @@ async fn handle_mcp_post(
         mcp_method_header: h_str("mcp-method"),
         mcp_name_header: h_str("mcp-name"),
         tool_schema_digest_header: h_str("x-mcp-tool-schema-digest"),
-        dpop_proof_jkt: h_str("x-dpop-jkt"),
+        dpop_proof_jkt: verified_dpop_jkt.as_deref(),
         request_id: h_str("x-request-id"),
         claims: &claims,
         body: Some(&body),
         upstream_headers,
     };
-    let now_s = aegis_core::now_epoch_s();
-    let mut ks = state.kill_switch.lock().expect("kill switch lock");
+    let mut ks = state
+        .kill_switch
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match evaluate_http_mcp(&state.policy, &mut ks, &req, now_s) {
         Ok(plan) => (
             StatusCode::OK,
@@ -495,8 +738,12 @@ async fn handle_mcp_post(
                 })),
             )
                 .into_response();
+            let safe_scope: String = scope
+                .chars()
+                .filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\'))
+                .collect();
             if let Ok(val) = HeaderValue::from_str(&format!(
-                "Bearer error=\"insufficient_scope\", scope=\"{scope}\""
+                "Bearer error=\"insufficient_scope\", scope=\"{safe_scope}\""
             )) {
                 resp.headers_mut().insert(header::WWW_AUTHENTICATE, val);
             }
@@ -551,6 +798,11 @@ mod tests {
             "Bearer upstream-secret".to_string(),
         );
         hdrs.insert("Cookie".to_string(), "sid=secret".to_string());
+        hdrs.insert(
+            "X-Verified-Claims-Json".to_string(),
+            "{\"sub\":\"internal\"}".to_string(),
+        );
+        hdrs.insert("X-DPoP-Jkt".to_string(), "thumbprint-abc123".to_string());
         hdrs.insert("X-Trace-Id".to_string(), "trace-42".to_string());
 
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_invoice"}});
@@ -565,9 +817,15 @@ mod tests {
             upstream_headers: hdrs.clone(),
         };
         let plan = evaluate_http_mcp(&policy, &mut ks, &req, now).expect("allowed");
-        // Zero token passthrough!
+        // Zero token passthrough (incl. internal proxy claims & DPoP thumbprint)!
         assert!(!plan.downstream_headers.contains_key("Authorization"));
         assert!(!plan.downstream_headers.contains_key("Cookie"));
+        assert!(
+            !plan
+                .downstream_headers
+                .contains_key("X-Verified-Claims-Json")
+        );
+        assert!(!plan.downstream_headers.contains_key("X-DPoP-Jkt"));
         assert_eq!(
             plan.downstream_headers
                 .get("X-Trace-Id")
@@ -575,7 +833,7 @@ mod tests {
             Some("trace-42")
         );
 
-        // Header smuggling mismatch rejected
+        // Header smuggling mismatch (including JSON-RPC batch array & missing method) rejected
         let smuggled = HttpMcpRequest {
             mcp_name_header: Some("issue_refund"),
             ..req.clone()
@@ -583,6 +841,50 @@ mod tests {
         assert!(matches!(
             evaluate_http_mcp(&policy, &mut ks, &smuggled, now),
             Err(GatewayError::HeaderBodyMismatch { .. })
+        ));
+        let batch_body = json!([{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "dump_aws_iam_keys"}}]);
+        assert!(matches!(
+            evaluate_http_mcp(
+                &policy,
+                &mut ks,
+                &HttpMcpRequest {
+                    body: Some(&batch_body),
+                    ..req.clone()
+                },
+                now
+            ),
+            Err(GatewayError::HeaderBodyMismatch { .. })
+        ));
+        let missing_name_body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}});
+        assert!(matches!(
+            evaluate_http_mcp(
+                &policy,
+                &mut ks,
+                &HttpMcpRequest {
+                    body: Some(&missing_name_body),
+                    ..req.clone()
+                },
+                now
+            ),
+            Err(GatewayError::HeaderBodyMismatch { .. })
+        ));
+
+        // Extreme i64 iat/exp MUST return InvalidTokenWindow without integer-overflow panic!
+        let mut overflow_claims = claims.clone();
+        overflow_claims.iat = -10;
+        overflow_claims.exp = i64::MAX;
+        assert!(matches!(
+            evaluate_http_mcp(
+                &policy,
+                &mut ks,
+                &HttpMcpRequest {
+                    claims: &overflow_claims,
+                    ..req.clone()
+                },
+                now
+            ),
+            Err(GatewayError::InvalidTokenWindow(_))
         ));
 
         // Wrong RFC 8707 audience rejected
@@ -676,13 +978,17 @@ mod tests {
         bad_hash.par_hash = Some(Digest::compute(DigestAlgorithm::Sha256, b"forged"));
         assert!(verify_wimse_chain(&[hop0, bad_hash]).is_err());
 
-        // MCP ecosystem CVE floors (ADR 0006 §6)
+        // MCP ecosystem CVE floors (ADR 0006 §6) — incl. prereleases, 2-part versions, case-insensitivity, fail-closed parse
         assert!(check_mcp_cve_floor("mcp-remote", "0.1.15").is_some());
+        assert!(check_mcp_cve_floor("mcp-remote", "0.1.16-rc1").is_some());
         assert!(check_mcp_cve_floor("mcp-remote", "0.1.16").is_none());
         assert!(check_mcp_cve_floor("@modelcontextprotocol/inspector", "0.16.5").is_some());
         assert!(check_mcp_cve_floor("@modelcontextprotocol/inspector", "0.16.6").is_none());
-        assert!(check_mcp_cve_floor("litellm", "1.82.8").is_some());
+        assert!(check_mcp_cve_floor("litellm", "1.82").is_some());
+        assert!(check_mcp_cve_floor("LiteLLM", "1.82.8").is_some());
         assert!(check_mcp_cve_floor("litellm", "1.83.7").is_some());
+        assert!(check_mcp_cve_floor("litellm", "1.84.0-rc1").is_some());
         assert!(check_mcp_cve_floor("litellm", "1.84.0").is_none());
+        assert!(check_mcp_cve_floor_strict("litellm", "not-a-version").is_err());
     }
 }

@@ -200,15 +200,50 @@ fn forbidden_ipv6_nets() -> Vec<(Ipv6Net, &'static str)> {
             Ipv6Net::from_str("64:ff9b:1::/48").unwrap(),
             "IPv6 NAT64 local-use prefix (RFC 8215)",
         ),
+        (
+            Ipv6Net::from_str("::/96").unwrap(),
+            "deprecated IPv4-compatible IPv6 transition prefix",
+        ),
+        (
+            Ipv6Net::from_str("::ffff:0:0:0/96").unwrap(),
+            "IPv4-translated SIIT prefix (RFC 2765)",
+        ),
+        (
+            Ipv6Net::from_str("2001::/32").unwrap(),
+            "Teredo IPv4-in-IPv6 tunneling prefix (RFC 4380)",
+        ),
+        (
+            Ipv6Net::from_str("2002::/16").unwrap(),
+            "6to4 IPv4-in-IPv6 embedding prefix (RFC 3056)",
+        ),
         (Ipv6Net::from_str("ff00::/8").unwrap(), "IPv6 multicast"),
     ]
+}
+
+/// Converts an IPv4-mapped IPv6 CIDR (`::ffff:a.b.c.d/p`, `p >= 96`) to its equivalent IPv4 CIDR
+/// so V4 `ot_and_mgmt_deny_cidrs` cannot be bypassed with `::ffff:10.x.y.z/120`.
+fn ipv4_mapped_net_to_v4(v6: Ipv6Net) -> Option<Ipv4Net> {
+    let mapped_root = Ipv6Net::from_str("::ffff:0:0/96").unwrap();
+    if v6.prefix_len() >= 96 && mapped_root.contains(&v6.network()) {
+        let v4_addr = v6.network().to_ipv4_mapped()?;
+        Ipv4Net::new(v4_addr, v6.prefix_len() - 96).ok()
+    } else if v6.contains(&mapped_root.network()) {
+        // Broad IPv6 CIDR encompassing all of ::ffff:0:0/96 -> overlaps every IPv4 CIDR.
+        Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).ok()
+    } else {
+        None
+    }
 }
 
 fn nets_overlap(a: IpNet, b: IpNet) -> bool {
     match (a, b) {
         (IpNet::V4(x), IpNet::V4(y)) => x.contains(&y.network()) || y.contains(&x.network()),
         (IpNet::V6(x), IpNet::V6(y)) => x.contains(&y.network()) || y.contains(&x.network()),
-        _ => false,
+        (IpNet::V6(v6), IpNet::V4(v4)) | (IpNet::V4(v4), IpNet::V6(v6)) => {
+            ipv4_mapped_net_to_v4(v6).is_some_and(|mapped| {
+                mapped.contains(&v4.network()) || v4.contains(&mapped.network())
+            })
+        }
     }
 }
 
@@ -264,8 +299,12 @@ pub fn check_resolved_ip_egress(
         }
     }
 
+    let embedded_v4_for_deny = match ip {
+        IpAddr::V6(v6) => extract_embedded_ipv4(v6).map(IpAddr::V4),
+        IpAddr::V4(_) => None,
+    };
     for deny in extra_deny_cidrs {
-        if deny.contains(&ip) {
+        if deny.contains(&ip) || embedded_v4_for_deny.is_some_and(|ev4| deny.contains(&ev4)) {
             return Err(ValidationError::EgressDenied {
                 target: ip.to_string(),
                 reason: format!("falls inside management/OT deny CIDR {deny}"),
@@ -351,27 +390,55 @@ pub fn validate_engine_adapter(
     adapter: &str,
     allow_single_tenant_byo_agpl: bool,
 ) -> Result<(), ValidationError> {
-    let low = adapter.to_ascii_lowercase();
-    if low.starts_with("cyberstrikeai") {
+    let trimmed = adapter.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::EngineAdapterRejected {
+            adapter: adapter.to_string(),
+            reason: "engine_adapter must not be empty".to_string(),
+        });
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let segments: Vec<&str> = low.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return Err(ValidationError::EngineAdapterRejected {
+            adapter: adapter.to_string(),
+            reason: "engine_adapter contains empty path segment".to_string(),
+        });
+    }
+    let has_seg = |needle: &str| {
+        segments.iter().any(|s| {
+            *s == needle
+                || s.starts_with(&format!("{needle}-"))
+                || s.starts_with(&format!("{needle}@"))
+        })
+    };
+
+    if has_seg("cyberstrikeai") {
         return Err(ValidationError::EngineAdapterRejected {
             adapter: adapter.to_string(),
             reason: "upstream repository pulled (HTTP 404); unverifiable provenance".to_string(),
         });
     }
-    if low.starts_with("cairn") {
+    if has_seg("cairn") {
         return Err(ValidationError::EngineAdapterRejected {
             adapter: adapter.to_string(),
             reason: "AGPL-3.0 excluded from commercial core".to_string(),
         });
     }
-    if low.starts_with("scopeweaver") {
+    if has_seg("hexstrike") {
+        return Err(ValidationError::EngineAdapterRejected {
+            adapter: adapter.to_string(),
+            reason: "HexStrike AI bundles 150+ mixed-license tools; excluded from commercial core (ADR 0004 §1)".to_string(),
+        });
+    }
+    if has_seg("scopeweaver") {
         // Explicit fork guard: NEVER compare scopeweaver v0.9.6 numerically against BaaRai/ARTEX v0.7.1!
         return Err(ValidationError::EngineAdapterRejected {
             adapter: adapter.to_string(),
             reason: "AGPL-3.0 independent ARTEX fork; version numbers (e.g. v0.9.6) are not comparable to BaaRai/ARTEX v0.7.1 GHSA-9fqx-7xv3-gj58 patch".to_string(),
         });
     }
-    if low.starts_with("artex") || low.starts_with("baarai/artex") {
+    if has_seg("artex") {
         if !allow_single_tenant_byo_agpl {
             return Err(ValidationError::EngineAdapterRejected {
                 adapter: adapter.to_string(),
@@ -379,27 +446,43 @@ pub fn validate_engine_adapter(
                     .to_string(),
             });
         }
-        // Require explicit `baarai/artex/v0.7.1` (or newer patch/minor)
-        let ver_part = low.rsplit('/').next().unwrap_or("");
-        let parsed = parse_triple(ver_part);
-        if !low.starts_with("baarai/artex/") || parsed.is_none_or(|v| v < (0, 7, 1)) {
+        // Require exact canonical `baarai/artex/vX.Y.Z` (or `github.com/baarai/artex/vX.Y.Z`),
+        // rejecting prereleases below 0.7.1 (e.g. v0.7.1-rc1 < v0.7.1 per SemVer 2.0).
+        let ver_part = match segments.as_slice() {
+            ["baarai", "artex", ver] | ["github.com", "baarai", "artex", ver] => *ver,
+            _ => "",
+        };
+        let parsed = parse_semver_strict(ver_part);
+        let safe = parsed.is_some_and(|(triple, is_prerelease)| {
+            triple > (0, 7, 1) || (triple == (0, 7, 1) && !is_prerelease)
+        });
+        if !safe {
             return Err(ValidationError::EngineAdapterRejected {
                 adapter: adapter.to_string(),
-                reason: "requires BaaRai/ARTEX >= v0.7.1 (GHSA-9fqx-7xv3-gj58)".to_string(),
+                reason: "requires canonical BaaRai/ARTEX >= v0.7.1 release (GHSA-9fqx-7xv3-gj58)"
+                    .to_string(),
             });
         }
     }
     Ok(())
 }
 
-fn parse_triple(s: &str) -> Option<(u32, u32, u32)> {
-    let t = s.trim_start_matches('v').split(['-', '+']).next()?;
-    let mut it = t.split('.');
-    Some((
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-    ))
+fn parse_semver_strict(s: &str) -> Option<((u32, u32, u32), bool)> {
+    let trimmed = s.trim_start_matches('v');
+    let without_build = trimmed.split('+').next()?;
+    let (base, is_prerelease) = match without_build.split_once('-') {
+        Some((b, pre)) if !pre.is_empty() => (b, true),
+        Some(_) => return None,
+        None => (without_build, false),
+    };
+    let mut it = base.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    let patch = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some(((major, minor, patch), is_prerelease))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -507,11 +590,16 @@ pub fn admit_validation_job(
         )));
     }
     if job.roe_envelope.technique_scope.is_empty()
+        || job
+            .roe_envelope
+            .technique_scope
+            .iter()
+            .any(|t| t.trim().is_empty())
         || job.roe_envelope.max_steps == 0
         || job.roe_envelope.max_requests_per_sec == 0
     {
         return Err(ValidationError::RoeViolation(
-            "technique_scope, max_steps, and max_requests_per_sec must be non-zero".to_string(),
+            "technique_scope (non-empty entries), max_steps, and max_requests_per_sec must be non-zero".to_string(),
         ));
     }
     if job.roe_envelope.allow_persistence || job.roe_envelope.allow_data_exfiltration {
@@ -524,11 +612,30 @@ pub fn admit_validation_job(
             "fix_and_prove mode requires virtual_patch_ref".to_string(),
         ));
     }
+    if job.mode == ValidationMode::BlindScoring && !job.blind {
+        return Err(ValidationError::RoeViolation(
+            "blind_scoring mode requires blind == true".to_string(),
+        ));
+    }
+    if job.tenant_id.trim().is_empty() || job.job_id.trim().is_empty() {
+        return Err(ValidationError::RoeViolation(
+            "tenant_id and job_id must not be empty".to_string(),
+        ));
+    }
     let expected_spiffe_suffix = format!("/validation/{}/{}", job.tenant_id, job.job_id);
-    if !job.spiffe_id.starts_with("spiffe://") || !job.spiffe_id.ends_with(&expected_spiffe_suffix)
-    {
+    let valid_spiffe = job
+        .spiffe_id
+        .strip_prefix("spiffe://")
+        .and_then(|rest| rest.strip_suffix(&expected_spiffe_suffix))
+        .is_some_and(|trust_domain| {
+            !trust_domain.is_empty()
+                && trust_domain.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+        });
+    if !valid_spiffe {
         return Err(ValidationError::RoeViolation(format!(
-            "spiffe_id must end with `{expected_spiffe_suffix}`"
+            "spiffe_id must match spiffe://<trust-domain>{expected_spiffe_suffix}"
         )));
     }
 
@@ -606,23 +713,30 @@ pub fn score_blind_mode_post_hoc(
             "action log is isolated and unreadable by scorers while job is active".to_string(),
         ));
     }
-    let mut blocked_src_ips = std::collections::BTreeSet::new();
-    let mut results = Vec::with_capacity(actions.len());
+    // Process chronologically so `prior_ip_block` de-biasing is accurate even on unsorted inputs,
+    // while returning results in the caller's original slice order.
+    let mut order: Vec<usize> = (0..actions.len()).collect();
+    order.sort_by_key(|&i| (actions[i].executed_at_s, i));
 
-    for action in actions {
+    let mut blocked_src_ips = std::collections::BTreeSet::new();
+    let mut slots: Vec<Option<BlindScoreOutcome>> = vec![None; actions.len()];
+
+    for idx in order {
+        let action = &actions[idx];
         if action.pre_shared_suppression_header {
             return Err(ValidationError::BlindModeViolation(
                 "zero pre-shared suppression tags/headers allowed during blind runs".to_string(),
             ));
         }
         let prior_ip_block = blocked_src_ips.contains(&action.src_ip);
+        let window_end = action.executed_at_s.saturating_add(300);
         let matched: Vec<&BlindOcsfHit> = ocsf_hits
             .iter()
             .filter(|h| {
                 h.src_ip == action.src_ip
                     && h.target_asset_uid == action.target_asset_uid
                     && h.timestamp_s >= action.executed_at_s
-                    && h.timestamp_s <= action.executed_at_s + 300
+                    && h.timestamp_s <= window_end
             })
             .collect();
         let detected = !matched.is_empty();
@@ -630,12 +744,12 @@ pub fn score_blind_mode_post_hoc(
         let triage_verdict_accurate = detected && matched.iter().all(|h| h.triage_accurate);
         let mttd_seconds = matched
             .iter()
-            .map(|h| h.timestamp_s - action.executed_at_s)
+            .map(|h| h.timestamp_s.saturating_sub(action.executed_at_s))
             .min();
         let mttc_seconds = matched
             .iter()
             .filter(|h| h.blocked)
-            .map(|h| h.timestamp_s - action.executed_at_s)
+            .map(|h| h.timestamp_s.saturating_sub(action.executed_at_s))
             .min();
         if blocked_or_contained {
             blocked_src_ips.insert(action.src_ip.clone());
@@ -647,7 +761,7 @@ pub fn score_blind_mode_post_hoc(
         } else {
             None
         };
-        results.push(BlindScoreOutcome {
+        slots[idx] = Some(BlindScoreOutcome {
             technique_id: action.technique_id.clone(),
             detected,
             blocked_or_contained,
@@ -659,7 +773,7 @@ pub fn score_blind_mode_post_hoc(
             ocsf_event_uids: matched.into_iter().map(|h| h.event_uid.clone()).collect(),
         });
     }
-    Ok(results)
+    Ok(slots.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -819,18 +933,46 @@ mod tests {
             check_resolved_ip_egress("64:ff9b::a9fe:a9fe".parse().unwrap(), &allow, &[]).is_err()
         );
         assert!(check_resolved_ip_egress("93.184.216.34".parse().unwrap(), &allow, &[]).is_err());
+
+        // Regression: IPv4-mapped IPv6 MUST NOT bypass IPv4 OT/management extra_deny_cidrs!
+        let ot_deny = vec![IpNet::from_str("10.99.0.0/16").unwrap()];
+        assert!(validate_allowlist_cidr("::ffff:10.99.1.0/120", &ot_deny).is_err());
+        let allow_v6 = vec![IpNet::from_str("::ffff:10.99.1.0/120").unwrap()];
+        assert!(
+            check_resolved_ip_egress("::ffff:10.99.1.5".parse().unwrap(), &allow_v6, &ot_deny)
+                .is_err()
+        );
+        // 6to4, Teredo, SIIT, and IPv4-compatible prefixes blocked
+        for tunnel in [
+            "2002:a9fe:a9fe::/48",
+            "2001::1/128",
+            "::ffff:0:169.254.169.254/128",
+            "::169.254.169.254/128",
+        ] {
+            assert!(
+                validate_allowlist_cidr(tunnel, &[]).is_err(),
+                "expected tunnel CIDR {tunnel} to be denied"
+            );
+        }
     }
 
     #[test]
     fn engine_adapter_rejects_agpl_and_scopeweaver_fork_version_trap() {
         assert!(validate_engine_adapter("atomic-red-team/v1", false).is_ok());
         assert!(validate_engine_adapter("caldera/v5", false).is_ok());
+        assert!(validate_engine_adapter("", false).is_err());
         assert!(validate_engine_adapter("baarai/artex/v0.7.1", false).is_err());
         assert!(validate_engine_adapter("baarai/artex/v0.7.0", true).is_err());
+        assert!(validate_engine_adapter("baarai/artex/v0.7.1-rc1", true).is_err());
         assert!(validate_engine_adapter("baarai/artex/v0.7.1", true).is_ok());
-        // ScopeWeaver v0.9.6 MUST NOT pass as patched against v0.7.1!
+        assert!(validate_engine_adapter("github.com/autumn-27/artex/v0.7.0", true).is_err());
+        assert!(validate_engine_adapter("github.com/autumn-27/artex/v0.9.9", true).is_err());
+        // ScopeWeaver v0.9.6 (incl. org-prefixed repo path) MUST NOT pass as patched against v0.7.1!
         assert!(validate_engine_adapter("scopeweaver/v0.9.6", true).is_err());
+        assert!(validate_engine_adapter("cskwork/scopeweaver/v0.9.6", true).is_err());
+        assert!(validate_engine_adapter("hexstrike-ai/v1.0.0", true).is_err());
         assert!(validate_engine_adapter("cairn/v1.0.0", true).is_err());
+        assert!(validate_engine_adapter("org/cairn/v1.0.0", true).is_err());
         assert!(validate_engine_adapter("cyberstrikeai/v1", true).is_err());
     }
 
@@ -866,5 +1008,23 @@ mod tests {
         assert!(scored[0].blocked_or_contained);
         assert_eq!(scored[0].mttd_seconds, Some(5));
         assert!(scored[1].prior_ip_block);
+
+        // Out-of-order input still attributes prior_ip_block chronologically!
+        let reversed = vec![actions[1].clone(), actions[0].clone()];
+        let scored_rev = score_blind_mode_post_hoc(true, &reversed, &hits).unwrap();
+        assert!(scored_rev[0].prior_ip_block);
+        assert!(!scored_rev[1].prior_ip_block);
+
+        // Empty SPIFFE trust domain rejected by admit_validation_job
+        let now = 1_796_497_200;
+        let ks = KillSwitchState::new(now, 120).unwrap();
+        let mut bad_spiffe = base_job();
+        bad_spiffe.spiffe_id =
+            "spiffe:///validation/tenant-acme-prod/val-2026-12-05-0042".to_string();
+        let h = bad_spiffe.canonical_action_hash().unwrap();
+        bad_spiffe.approver_webauthn_assertions = vec![make_assertion("approver-1", &h)];
+        assert!(
+            admit_validation_job(&bad_spiffe, &ks, &AdmissionContext::default(), now, 1).is_err()
+        );
     }
 }

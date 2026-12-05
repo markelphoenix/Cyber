@@ -11,7 +11,7 @@ enabled = false
 [sources.ocsf_http_ingest]
 type = "http_server"
 address = "0.0.0.0:8686"
-encoding = "json"
+decoding.codec = "json"
 path = "/v1/events"
 
 [sources.sample_file_ingest]
@@ -23,20 +23,18 @@ read_from = "beginning"
 type = "remap"
 inputs = ["ocsf_http_ingest", "sample_file_ingest"]
 drop_on_error = false
+drop_on_abort = true
 reroute_dropped = true
 source = '''
 if is_string(.message) {
   parsed, err = parse_json(.message)
   if err != null {
-    .dlq_reason = "invalid_json"
-    .dlq_error = to_string(err)
     abort
   }
   . = parsed
 }
 
 if !exists(.class_uid) || !is_integer(.class_uid) {
-  .dlq_reason = "missing_or_invalid_class_uid"
   abort
 }
 
@@ -54,19 +52,13 @@ inputs = ["parse_and_normalize_ocsf"]
 
 [transforms.route_priority.route]
 # Priority tier: preserve CRITICAL alerts, honeypot triggers, Auth (3002), Process (1007), MCP/A2A (9001).
+# All remaining events flow exclusively to `route_priority._unmatched` (prevents duplicate ClickHouse writes).
 high_priority = '''
   .severity_upper == "CRITICAL" ||
   .class_uid == 3002 ||
   .class_uid == 1007 ||
   .class_uid == 9001 ||
   includes(["export_payroll_csv", "dump_aws_iam_keys"], to_string(.tool_name) ?? "")
-'''
-# Sheddable verbose tier: benign DNS (4003) / HTTP (4002) / Net (4001) telemetry.
-verbose_sheddable = '''
-  .severity_upper != "CRITICAL" &&
-  .class_uid != 3002 &&
-  .class_uid != 1007 &&
-  .class_uid != 9001
 '''
 
 [transforms.vrl_pii_tokenize_pre_egress]
@@ -97,6 +89,11 @@ database = "aegismesh_ocsf"
 table = "ocsf_events_v1_9"
 skip_unknown_fields = true
 
+[sinks.clickhouse_priority.auth]
+strategy = "basic"
+user = "${CLICKHOUSE_USER:-aegis}"
+password = "${CLICKHOUSE_PASSWORD:-change-me-local-only}"
+
 [sinks.clickhouse_priority.buffer]
 type = "disk"
 max_size = 536870912
@@ -105,11 +102,16 @@ when_full = "block"
 # Verbose sink: bounded disk WAL dropping newest verbose debug rows under saturation.
 [sinks.clickhouse_verbose]
 type = "clickhouse"
-inputs = ["route_priority.verbose_sheddable"]
+inputs = ["route_priority._unmatched"]
 endpoint = "http://clickhouse:8123"
 database = "aegismesh_ocsf"
 table = "ocsf_events_v1_9"
 skip_unknown_fields = true
+
+[sinks.clickhouse_verbose.auth]
+strategy = "basic"
+user = "${CLICKHOUSE_USER:-aegis}"
+password = "${CLICKHOUSE_PASSWORD:-change-me-local-only}"
 
 [sinks.clickhouse_verbose.buffer]
 type = "disk"

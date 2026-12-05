@@ -95,11 +95,7 @@ pub fn rfc9162_node_digest(
 
 fn largest_power_of_two_less_than(n: usize) -> usize {
     debug_assert!(n >= 2);
-    let mut k = 1usize;
-    while (k << 1) < n {
-        k <<= 1;
-    }
-    k
+    1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
 }
 
 /// Computes RFC 9162 §2.1.1 Merkle Tree Hash (`MTH`) over pre-hashed leaf digests.
@@ -213,6 +209,139 @@ pub fn verify_inclusion_proof(
     Ok(())
 }
 
+fn subproof(
+    alg: DigestAlgorithm,
+    m: usize,
+    leaves: &[Digest],
+    b: bool,
+) -> Result<Vec<Digest>, RecorderError> {
+    let n = leaves.len();
+    if m == n {
+        if b {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![compute_merkle_root(alg, leaves)?]);
+    }
+    let k = largest_power_of_two_less_than(n);
+    if m <= k {
+        let mut p = subproof(alg, m, &leaves[..k], b)?;
+        p.push(compute_merkle_root(alg, &leaves[k..])?);
+        Ok(p)
+    } else {
+        let mut p = subproof(alg, m - k, &leaves[k..], false)?;
+        p.push(compute_merkle_root(alg, &leaves[..k])?);
+        Ok(p)
+    }
+}
+
+/// Generates an RFC 9162 §2.1.4.1 Merkle consistency proof (`PROOF(first, D[second])`).
+pub fn compute_consistency_proof(
+    alg: DigestAlgorithm,
+    leaf_digests: &[Digest],
+    first_size: usize,
+    second_size: usize,
+) -> Result<Vec<Digest>, RecorderError> {
+    if second_size > leaf_digests.len() || first_size == 0 || first_size > second_size {
+        return Err(RecorderError::MerkleInvariant(format!(
+            "invalid consistency proof sizes first={first_size}, second={second_size}, available={}",
+            leaf_digests.len()
+        )));
+    }
+    if first_size == second_size {
+        return Ok(Vec::new());
+    }
+    subproof(alg, first_size, &leaf_digests[..second_size], true)
+}
+
+/// Verifies an RFC 9162 §2.1.4.2 Merkle consistency proof proving append-only extension from
+/// `(first_size, first_root)` to `(second_size, second_root)`.
+pub fn verify_consistency_proof(
+    first_size: u64,
+    second_size: u64,
+    first_root: &Digest,
+    second_root: &Digest,
+    proof: &[Digest],
+) -> Result<(), RecorderError> {
+    let alg = first_root.algorithm();
+    if second_root.algorithm() != alg {
+        return Err(RecorderError::MerkleInvariant(
+            "consistency proof root algorithm mismatch".to_string(),
+        ));
+    }
+    if first_size == 0 || first_size > second_size {
+        return Err(RecorderError::MerkleInvariant(format!(
+            "invalid consistency sizes first={first_size} second={second_size}"
+        )));
+    }
+    if first_size == second_size {
+        if !proof.is_empty() {
+            return Err(RecorderError::MerkleInvariant(
+                "consistency proof for equal sizes must be empty".to_string(),
+            ));
+        }
+        if first_root != second_root {
+            return Err(RecorderError::MerkleInvariant(
+                "roots differ for identical tree_size".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if proof.is_empty() {
+        return Err(RecorderError::MerkleInvariant(
+            "empty consistency proof for growing tree".to_string(),
+        ));
+    }
+
+    let mut path: Vec<Digest> = Vec::with_capacity(proof.len() + 1);
+    if first_size.is_power_of_two() {
+        path.push(first_root.clone());
+    }
+    for node in proof {
+        if node.algorithm() != alg {
+            return Err(RecorderError::MerkleInvariant(
+                "consistency proof node algorithm mismatch".to_string(),
+            ));
+        }
+        path.push(node.clone());
+    }
+
+    let mut fn_idx = first_size - 1;
+    let mut sn_idx = second_size - 1;
+    while (fn_idx & 1) == 1 {
+        fn_idx >>= 1;
+        sn_idx >>= 1;
+    }
+
+    let mut fr = path[0].clone();
+    let mut sr = path[0].clone();
+    for c in &path[1..] {
+        if sn_idx == 0 {
+            return Err(RecorderError::MerkleInvariant(
+                "consistency proof has extraneous sibling nodes".to_string(),
+            ));
+        }
+        if (fn_idx & 1) == 1 || fn_idx == sn_idx {
+            fr = rfc9162_node_digest(alg, c.raw_bytes(), fr.raw_bytes())?;
+            sr = rfc9162_node_digest(alg, c.raw_bytes(), sr.raw_bytes())?;
+            while (fn_idx & 1) == 0 && fn_idx != 0 {
+                fn_idx >>= 1;
+                sn_idx >>= 1;
+            }
+        } else {
+            sr = rfc9162_node_digest(alg, sr.raw_bytes(), c.raw_bytes())?;
+        }
+        fn_idx >>= 1;
+        sn_idx >>= 1;
+    }
+
+    if sn_idx != 0 || &fr != first_root || &sr != second_root {
+        return Err(RecorderError::MerkleInvariant(
+            "consistency proof failed root verification".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_no_trailing_newlines(value: &Value, path: &str, errors: &mut Vec<String>) {
     match value {
         Value::String(s) => {
@@ -321,14 +450,26 @@ pub fn verify_merkle_entry_json(instance: &Value) -> Result<(usize, Digest), Rec
         )));
     }
 
-    if let Some(ckpt) = instance.get("checkpoint")
-        && ckpt.get("tree_size").and_then(Value::as_u64) == Some(1)
-        && let Some(root_str) = ckpt.get("root_digest").and_then(Value::as_str)
-        && root_str != claimed_leaf_str
-    {
-        return Err(RecorderError::MerkleInvariant(
-            "genesis checkpoint.root_digest must equal leaf_digest".to_string(),
-        ));
+    if let Some(ckpt) = instance.get("checkpoint") {
+        let ckpt_size = ckpt
+            .get("tree_size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                RecorderError::MerkleInvariant("invalid checkpoint.tree_size".to_string())
+            })?;
+        if ckpt_size < tree_size || ckpt_size > MAX_SAFE_INT {
+            return Err(RecorderError::MerkleInvariant(format!(
+                "checkpoint.tree_size ({ckpt_size}) must be within {tree_size}..={MAX_SAFE_INT}"
+            )));
+        }
+        if ckpt_size == 1
+            && let Some(root_str) = ckpt.get("root_digest").and_then(Value::as_str)
+            && root_str != claimed_leaf_str
+        {
+            return Err(RecorderError::MerkleInvariant(
+                "genesis checkpoint.root_digest must equal leaf_digest".to_string(),
+            ));
+        }
     }
 
     Ok((jcs_bytes.len(), recomputed))
@@ -527,6 +668,16 @@ impl DualCheckpointVerifier {
         let ckpt_val = serde_json::to_value(checkpoint)?;
         let msg = jcs_canonical_bytes_no_floats(&ckpt_val)?;
 
+        let mut seen = std::collections::BTreeSet::new();
+        for s in sigs {
+            if !seen.insert((s.alg.as_str(), s.scope.as_str(), s.key_id.as_str())) {
+                return Err(RecorderError::Signature(format!(
+                    "duplicate signature entry for ({}, {}, {})",
+                    s.alg, s.scope, s.key_id
+                )));
+            }
+        }
+
         let ed = sigs
             .iter()
             .find(|s| {
@@ -703,11 +854,20 @@ impl FlightRecorder {
             ));
         }
         let alg = entries[0].leaf_digest.algorithm();
+        let expected_tenant = entries[0].entry_core.tenant_id.as_str();
+        let expected_stream = entries[0].entry_core.log_stream_id.as_str();
         let mut leaves = Vec::with_capacity(entries.len());
 
         for (idx, entry) in entries.iter().enumerate() {
             let val = serde_json::to_value(entry)?;
             let (_, recomputed_leaf) = verify_merkle_entry_json(&val)?;
+            if entry.entry_core.tenant_id != expected_tenant
+                || entry.entry_core.log_stream_id != expected_stream
+            {
+                return Err(RecorderError::MerkleInvariant(format!(
+                    "entry {idx} spliced from different tenant/log_stream_id"
+                )));
+            }
             if recomputed_leaf.algorithm() != alg {
                 return Err(RecorderError::MerkleInvariant(format!(
                     "entry {idx} changed digest algorithm"
@@ -966,6 +1126,64 @@ mod tests {
         let mut tampered = rec.entries().to_vec();
         tampered[3].signature_set[1].sig_b64 = BASE64_STD.encode(vec![0u8; 3309]);
         assert!(FlightRecorder::verify_chain(&tampered, Some(&verifier)).is_err());
+
+        // Duplicate signature tuple rejected
+        let mut dup_sig = rec.entries()[0].clone();
+        let copy = dup_sig.signature_set[0].clone();
+        dup_sig.signature_set.push(copy);
+        assert!(
+            verifier
+                .verify_checkpoint(&dup_sig.checkpoint, &dup_sig.signature_set)
+                .is_err()
+        );
+
+        // RFC 9162 §2.1.4 consistency proofs across all (first, second) pairs in 1..=7
+        for first in 1..=7usize {
+            let r1 =
+                compute_merkle_root(DigestAlgorithm::Sha256, &rec.leaf_digests()[..first]).unwrap();
+            for second in first..=7usize {
+                let r2 =
+                    compute_merkle_root(DigestAlgorithm::Sha256, &rec.leaf_digests()[..second])
+                        .unwrap();
+                let cp = compute_consistency_proof(
+                    DigestAlgorithm::Sha256,
+                    rec.leaf_digests(),
+                    first,
+                    second,
+                )
+                .unwrap();
+                verify_consistency_proof(first as u64, second as u64, &r1, &r2, &cp)
+                    .expect("consistency proof valid");
+                if first < second {
+                    let bad_root = Digest::compute(DigestAlgorithm::Sha256, b"split-view");
+                    assert!(
+                        verify_consistency_proof(first as u64, second as u64, &bad_root, &r2, &cp)
+                            .is_err()
+                    );
+                }
+            }
+        }
+
+        // Cross-stream splicing & checkpoint.tree_size < entry_core.tree_size rejected
+        let mut small_ckpt = serde_json::to_value(&rec.entries()[3]).unwrap();
+        small_ckpt["checkpoint"]["tree_size"] = json!(2);
+        assert!(verify_merkle_entry_json(&small_ckpt).is_err());
+
+        let mut spliced = rec.entries()[..2].to_vec();
+        spliced[1].entry_core.log_stream_id = "stream-other".to_string();
+        let s_jcs =
+            jcs_canonical_bytes_no_floats(&serde_json::to_value(&spliced[1].entry_core).unwrap())
+                .unwrap();
+        spliced[1].leaf_digest = rfc9162_leaf_digest(DigestAlgorithm::Sha256, &s_jcs);
+        spliced[1].checkpoint.root_digest = compute_merkle_root(
+            DigestAlgorithm::Sha256,
+            &[
+                spliced[0].leaf_digest.clone(),
+                spliced[1].leaf_digest.clone(),
+            ],
+        )
+        .unwrap();
+        assert!(FlightRecorder::verify_chain(&spliced, None).is_err());
     }
 
     #[test]

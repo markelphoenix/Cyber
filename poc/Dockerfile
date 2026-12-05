@@ -4,6 +4,12 @@
 FROM rust:1.98.0-slim-bookworm AS builder
 WORKDIR /workspace
 
+# Required on Linux strictly for the build-dependency `cmw 0.1.2 -> reqwest -> openssl-sys`
+# pulled by `ear 0.6.0` (not linked into the compiled runtime binaries).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # Preserve relative layout so `include_str!("../../../../docs/schemas/...")` resolves cleanly.
 COPY docs/schemas ./docs/schemas
 COPY poc ./poc

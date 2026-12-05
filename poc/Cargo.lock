@@ -19,6 +19,7 @@ dependencies = [
  "aegis-core",
  "regex",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -91,7 +92,9 @@ dependencies = [
  "aegis-core",
  "aegis-recorder",
  "axum",
+ "base64 0.23.1",
  "clap",
+ "p256",
  "regex",
  "serde",
  "serde_json",

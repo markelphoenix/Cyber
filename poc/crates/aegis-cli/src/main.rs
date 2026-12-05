@@ -7,11 +7,15 @@ use aegis_camel::{
     Tainted, TicketPiiTokenizer, run_quarantined_extraction,
 };
 use aegis_cbom::{CbomObservation, export_cyclonedx_1_7, normalize_and_score};
-use aegis_core::{DigestAlgorithm, KillSwitchState};
+use aegis_core::{
+    ClockSync, ClockSyncProtocol, Digest, DigestAlgorithm, KillSwitchLevel, KillSwitchState,
+    decode_strict_base64, format_utc_rfc3339, now_epoch_s,
+};
 use aegis_ices::IcesEmailWorker;
-use aegis_mcpd::gateway::check_mcp_cve_floor;
+use aegis_mcpd::gateway::check_mcp_cve_floor_strict;
 use aegis_recorder::{
-    DualCheckpointSigner, FlightRecorder, verify_advr_json, verify_merkle_entry_json,
+    ActorRecord, DualCheckpointSigner, FlightRecorder, InvocationRecord, NewFlightEvent,
+    PolicyRecord, verify_advr_json, verify_merkle_entry_json,
 };
 use aegis_tee::{EarVerifierPolicy, TrustedJwks, verify_composite_ear_jwt};
 use aegis_ux::{
@@ -74,6 +78,9 @@ enum Commands {
         nonce: String,
         #[arg(long)]
         now_epoch_s: i64,
+        /// Allow deterministic replay of archived historical fixtures against `--now-epoch-s` (default fail-closed: false).
+        #[arg(long, default_value_t = false)]
+        allow_historical_clock: bool,
     },
     /// Replay a 24h OCSF v1.9.0 NDJSON buffer and run behavioral AOF detection.
     Replay {
@@ -146,17 +153,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwk_path,
             nonce,
             now_epoch_s,
+            allow_historical_clock,
         } => {
             let jwk_str = std::fs::read_to_string(jwk_path)?;
             let mut jwks = TrustedJwks::new();
             jwks.insert_p256_jwk(kid, &jwk_str)?;
-            let res = verify_composite_ear_jwt(
-                &jwt,
-                &jwks,
-                &EarVerifierPolicy::default(),
-                &nonce,
-                now_epoch_s,
-            )?;
+            let policy = EarVerifierPolicy {
+                allow_historical_clock,
+                ..EarVerifierPolicy::default()
+            };
+            let res = verify_composite_ear_jwt(&jwt, &jwks, &policy, &nonce, now_epoch_s)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Replay {
@@ -203,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if export_cyclonedx {
                 let bom = export_cyclonedx_1_7(
                     tenant_id.as_deref().unwrap_or("tenant-demo"),
-                    "2026-12-05T19:00:00Z",
+                    &format_utc_rfc3339(now_epoch_s()),
                     &scored,
                 );
                 println!("{}", serde_json::to_string_pretty(&bom)?);
@@ -276,14 +282,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::CheckCveFloor { package, version } => {
-            if let Some(v) = check_mcp_cve_floor(&package, &version) {
-                eprintln!(
-                    "VULNERABLE: {} {:?} < required {:?} ({})",
-                    v.package, v.installed, v.minimum, v.cve
-                );
-                std::process::exit(2);
+            match check_mcp_cve_floor_strict(&package, &version) {
+                Ok(Some(v)) => {
+                    eprintln!(
+                        "VULNERABLE: {} {:?} < required {:?} ({})",
+                        v.package, v.installed, v.minimum, v.cve
+                    );
+                    std::process::exit(2);
+                }
+                Err(reason) => {
+                    eprintln!("INVALID_VERSION: {reason}");
+                    std::process::exit(2);
+                }
+                Ok(None) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "status": "ok",
+                            "package": package,
+                            "version": version,
+                        }))?
+                    );
+                }
             }
-            println!(r#"{{"status":"ok","package":"{package}","version":"{version}"}}"#);
         }
         Commands::Demo => {
             let mut tok = TicketPiiTokenizer::new();
@@ -309,12 +330,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "kms://demo/mldsa65",
                 [2; 32],
             );
-            let _rec = FlightRecorder::new(
+            let mut rec = FlightRecorder::new(
                 "tenant-demo",
                 "stream-demo",
                 DigestAlgorithm::Sha256,
                 signer,
             );
+            let ts = format_utc_rfc3339(now_epoch_s());
+            let date = &ts[..10];
+            let entry = rec.append(NewFlightEvent {
+                entry_id: format!("mfr-{date}-demo0001"),
+                checkpoint_id: format!("ckpt-{date}-demo0001"),
+                timestamp_utc: ts,
+                clock_sync: ClockSync::evaluate(
+                    ClockSyncProtocol::NtsNtpRfc8915,
+                    true,
+                    250,
+                    100_000,
+                    2,
+                ),
+                actor: ActorRecord {
+                    agent_spiffe_id: "spiffe://acme.internal/agent/demo/camel-soc".to_string(),
+                    sub: "service:aegisctl-demo".to_string(),
+                    delegation_chain_digest: Digest::compute(DigestAlgorithm::Sha256, b"demo"),
+                    model_id: "claude-haiku-5-5".to_string(),
+                    gateway_component: "camel-soc".to_string(),
+                },
+                invocation: InvocationRecord {
+                    protocol: "camel-internal-v1".to_string(),
+                    mcp_method: "triage/decide".to_string(),
+                    tool_name: "hold_open_for_human".to_string(),
+                    prompt_template_digest: Digest::compute(DigestAlgorithm::Sha256, b"tmpl"),
+                    untrusted_input_digest: raw.digest(DigestAlgorithm::Sha256),
+                    tool_schema_digest: Digest::compute(DigestAlgorithm::Sha256, b"schema"),
+                    argument_digest: Digest::compute(DigestAlgorithm::Sha256, b"alt-demo-1"),
+                    result_digest: None,
+                },
+                policy: PolicyRecord {
+                    policy_bundle_digest: Digest::compute(DigestAlgorithm::Sha256, b"pol-v2.4"),
+                    decision: "step_up".to_string(),
+                    kill_switch_level: KillSwitchLevel::None,
+                    reason_code: "anti_suppression_hold_open".to_string(),
+                    taint_labels: vec![
+                        "UNTRUSTED_TELEMETRY".to_string(),
+                        "TOKENIZED_PII".to_string(),
+                    ],
+                    side_effects: vec![],
+                },
+                validation_ref: None,
+            })?;
+            let ed_sig_bytes = decode_strict_base64(&entry.signature_set[0].sig_b64)?.len();
+            let mldsa65_sig_bytes = decode_strict_base64(&entry.signature_set[1].sig_b64)?.len();
+            let leaf_digest = entry.leaf_digest.as_prefixed_string();
+            let verifier = rec.verifier();
+            FlightRecorder::verify_chain(rec.entries(), Some(&verifier))?;
+
             let preset = run_three_question_wizard(
                 IndustryPreset::SaasStartup,
                 CloudStack::GoogleWorkspace,
@@ -325,6 +395,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&json!({
                     "camel_disposition": format!("{disp:?}"),
                     "pii_tokens_mapped": tok.lookup_count(),
+                    "merkle_leaf_digest": leaf_digest,
+                    "ed25519_sig_bytes": ed_sig_bytes,
+                    "mldsa65_sig_bytes": mldsa65_sig_bytes,
                     "wizard_preset": preset.preset_name,
                     "mosca_deadline": preset.mosca_default_deadline_year,
                     "status": "all_subsystems_ready"

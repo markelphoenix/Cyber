@@ -139,3 +139,18 @@ jobs:
           }
           console.log("Verified " + blocks + " Mermaid blocks cleanly.");
           '
+
+  config-validation:
+    name: Docker Compose & Vector VRL Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate docker-compose.yml schema
+        run: docker compose -f poc/docker-compose.yml config -q
+      - name: Validate Vector 0.44.0 config and VRL transforms
+        run: |
+          docker run --rm \
+            -v "$PWD/poc/config/vector/vector.toml:/etc/vector/vector.toml:ro" \
+            -v "$PWD/poc/data/sample_ocsf_24h.ndjson:/etc/vector/sample_ocsf_24h.ndjson:ro" \
+            timberio/vector:0.44.0-debian \
+            validate --no-environment /etc/vector/vector.toml

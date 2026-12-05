@@ -172,6 +172,11 @@ pub fn compute_mosca(
     }
 
     let z_years = deadline_year_d - t_now_year;
+    if !z_years.is_finite() {
+        return Err(CbomError::InvalidMoscaInput(
+            "Z = D - T_now overflowed f64".to_string(),
+        ));
+    }
     let (margin_years, formula) = match class {
         AssetCryptoClass::Confidentiality | AssetCryptoClass::LongLivedSignature => (
             x_shelf_life_years + y_migration_years - z_years,
@@ -179,6 +184,11 @@ pub fn compute_mosca(
         ),
         AssetCryptoClass::EphemeralAuthCert => (y_migration_years - z_years, "Y - Z"),
     };
+    if !margin_years.is_finite() {
+        return Err(CbomError::InvalidMoscaInput(
+            "Mosca margin overflowed f64".to_string(),
+        ));
+    }
 
     let bucket = if margin_years > 0.0 {
         MoscaBucket::ActNow
@@ -260,6 +270,12 @@ pub fn normalize_and_score(
     let mut scored = Vec::with_capacity(observations.len());
 
     for obs in observations {
+        if obs.confidence_pct > 100 {
+            return Err(CbomError::InvalidMoscaInput(format!(
+                "asset `{}` confidence_pct {} exceeds 100",
+                obs.asset_id, obs.confidence_pct
+            )));
+        }
         let tool_low = obs.sensor_tool.to_ascii_lowercase();
 
         // Guard 1: Suricata 8.0.8 cannot natively log TLS 1.3 / QUIC key_share NamedGroups.
@@ -395,10 +411,19 @@ pub fn export_cyclonedx_1_7(
         .iter()
         .map(|item| {
             let obs = &item.observation;
+            let alg_up = obs.algorithm.to_ascii_uppercase();
+            let is_symmetric_aead = alg_up.starts_with("AES-") || alg_up.starts_with("CHACHA20");
             let asset_type = match obs.crypto_class {
                 AssetCryptoClass::EphemeralAuthCert => "certificate",
                 AssetCryptoClass::LongLivedSignature => "algorithm",
+                AssetCryptoClass::Confidentiality if is_symmetric_aead => "related-crypto-material",
                 AssetCryptoClass::Confidentiality => "protocol",
+            };
+            let primitive = match obs.crypto_class {
+                AssetCryptoClass::Confidentiality if is_symmetric_aead => "ae",
+                AssetCryptoClass::Confidentiality => "kem",
+                AssetCryptoClass::LongLivedSignature => "signature",
+                AssetCryptoClass::EphemeralAuthCert => "pke",
             };
             json!({
                 "type": "cryptographic-asset",
@@ -407,11 +432,7 @@ pub fn export_cyclonedx_1_7(
                 "cryptoProperties": {
                     "assetType": asset_type,
                     "algorithmProperties": {
-                        "primitive": match obs.crypto_class {
-                            AssetCryptoClass::Confidentiality => "kem",
-                            AssetCryptoClass::LongLivedSignature => "signature",
-                            AssetCryptoClass::EphemeralAuthCert => "pke",
-                        },
+                        "primitive": primitive,
                         "algorithmVariant": obs.algorithm,
                         "quantumSafe": obs.is_quantum_safe
                     }
@@ -626,6 +647,35 @@ mod tests {
                 false
             )
             .is_err()
+        );
+        assert!(
+            compute_mosca(
+                AssetCryptoClass::Confidentiality,
+                f64::MAX,
+                f64::MAX,
+                2030.0,
+                2026.9,
+                false
+            )
+            .is_err()
+        );
+        let mut bad_conf = sample_obs();
+        bad_conf.confidence_pct = 101;
+        assert!(normalize_and_score(&[bad_conf], 2026.9).is_err());
+
+        let mut sym = sample_obs();
+        sym.source_feed = CbomFeed::PkiIdApi;
+        sym.algorithm = "AES-256-GCM".into();
+        sym.is_quantum_safe = true;
+        let (sym_scored, _) = normalize_and_score(&[sym], 2026.9).unwrap();
+        let sym_bom = export_cyclonedx_1_7("t", "2026-12-05T19:00:00Z", &sym_scored);
+        assert_eq!(
+            sym_bom["components"][0]["cryptoProperties"]["assetType"],
+            "related-crypto-material"
+        );
+        assert_eq!(
+            sym_bom["components"][0]["cryptoProperties"]["algorithmProperties"]["primitive"],
+            "ae"
         );
     }
 }

@@ -104,10 +104,19 @@ fn canonical_dkimv2_input(
     selector: &str,
     body_hash: &Digest,
 ) -> Vec<u8> {
+    // Length-prefixed fields eliminate delimiter-injection ambiguity (e.g. `;s=` inside domain).
+    let d = domain.trim().to_ascii_lowercase();
+    let s = selector.trim();
+    let bh = body_hash.as_prefixed_string();
+    let f = from.trim().to_ascii_lowercase();
+    let subj = subject.trim();
     format!(
-        "d={domain};s={selector};bh={body_hash};from={};subject={}",
-        from.trim().to_ascii_lowercase(),
-        subject.trim()
+        "v2|d={}:{d}|s={}:{s}|bh={}:{bh}|from={}:{f}|subject={}:{subj}",
+        d.len(),
+        s.len(),
+        bh.len(),
+        f.len(),
+        subj.len()
     )
     .into_bytes()
 }
@@ -226,6 +235,12 @@ pub fn verify_dkimv2_ed25519(
     subject: &str,
     body_bytes: &[u8],
 ) -> Result<(), IcesError> {
+    if sig.alg != "ed25519-sha256" {
+        return Err(IcesError::DkimVerificationFailed(format!(
+            "expected alg ed25519-sha256, got {}",
+            sig.alg
+        )));
+    }
     let recomputed_bh = canonical_body_digest(body_bytes);
     if recomputed_bh != sig.body_hash {
         return Err(IcesError::DkimVerificationFailed(
@@ -338,32 +353,109 @@ impl AdapterV1 for IcesEmailWorker {
     }
 }
 
-fn parse_auth_token(header: &str, key: &str) -> AuthResult {
-    let low = header.to_ascii_lowercase();
-    let needle = format!("{key}=");
-    let Some(idx) = low.find(&needle) else {
-        return AuthResult::None;
-    };
-    let rest = &low[idx + needle.len()..];
-    let val = rest
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or("");
-    match val {
-        "pass" => AuthResult::Pass,
-        "softfail" => AuthResult::SoftFail,
-        "fail" | "permerror" | "temperror" | "hardfail" => AuthResult::Fail,
-        _ => AuthResult::None,
+fn strip_rfc5322_comments(header: &str) -> String {
+    let mut out = String::with_capacity(header.len());
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for ch in header.chars() {
+        if escaped {
+            if depth == 0 {
+                out.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && depth > 0 {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '(' => {
+                depth += 1;
+                out.push(' ');
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                out.push(' ');
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn auth_rank(r: AuthResult) -> u8 {
+    match r {
+        AuthResult::None => 0,
+        AuthResult::Pass => 1,
+        AuthResult::SoftFail => 2,
+        AuthResult::Fail => 3,
     }
 }
 
+/// Parses RFC 8601 `Authentication-Results` tokens ignoring `(...)` comments, enforcing strict
+/// token boundaries (blocking `x-dmarc=pass`), and returning the worst result (`Fail > SoftFail > Pass > None`).
+fn parse_auth_token(header: &str, key: &str) -> AuthResult {
+    let stripped = strip_rfc5322_comments(header).to_ascii_lowercase();
+    let needle = format!("{key}=");
+    let bytes = stripped.as_bytes();
+    let mut worst = AuthResult::None;
+    let mut start = 0usize;
+
+    while let Some(rel) = stripped[start..].find(&needle) {
+        let abs = start + rel;
+        let left_boundary = abs == 0
+            || bytes[abs - 1].is_ascii_whitespace()
+            || matches!(bytes[abs - 1], b';' | b',');
+        if left_boundary {
+            let rest = &stripped[abs + needle.len()..];
+            let val = rest
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            let parsed = match val {
+                "pass" => AuthResult::Pass,
+                "softfail" => AuthResult::SoftFail,
+                "fail" | "permerror" | "temperror" | "hardfail" => AuthResult::Fail,
+                _ => AuthResult::None,
+            };
+            if auth_rank(parsed) > auth_rank(worst) {
+                worst = parsed;
+            }
+        }
+        start = abs + needle.len();
+    }
+    worst
+}
+
 fn is_dangerous_attachment(filename: &str) -> bool {
-    let low = filename.trim().to_ascii_lowercase();
+    // Flag Unicode BiDi override / RTLO spoofing (e.g. `invoice\u{202E}fdp.exe`).
+    if filename.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F
+        )
+    }) {
+        return true;
+    }
+    // Trim trailing spaces and dots (Windows NTFS silently strips trailing dots on execution).
+    let low = filename
+        .trim()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_lowercase();
     let bad_exts = [
         ".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".iso", ".img",
         ".lnk", ".msi", ".dll", ".xlsm", ".docm", ".pptm", ".one",
     ];
     bad_exts.iter().any(|ext| low.ends_with(ext))
+}
+
+fn domains_aligned(from_domain: &str, dkim_domain: &str) -> bool {
+    let f = from_domain.trim().to_ascii_lowercase();
+    let d = dkim_domain.trim().to_ascii_lowercase();
+    !f.is_empty() && !d.is_empty() && (f == d || f.ends_with(&format!(".{d}")))
 }
 
 fn extract_urls(text: &str) -> Vec<String> {
@@ -407,20 +499,33 @@ impl IcesEmailWorker {
 
         // In mail-parser 1.0.4, text-only emails may appear in both body_text(0) and body_html(0)
         // (`PartRole::CopiedBody`). Extract primary text once for canonical DKIMv2 body hashing,
-        // and only append HTML if distinct from plain text.
+        // and collect ALL distinct text/plain + text/html MIME parts so multi-part splitting cannot evade rules.
         let primary_body = msg.body_text(0).map(|c| c.into_owned()).unwrap_or_default();
-        let html_body = msg.body_html(0).map(|c| c.into_owned()).unwrap_or_default();
+        let first_html = msg.body_html(0).map(|c| c.into_owned()).unwrap_or_default();
         let dkim_body = if !primary_body.is_empty() {
             primary_body.as_str()
         } else {
-            html_body.as_str()
+            first_html.as_str()
         };
-        let mut combined_body = primary_body.clone();
-        if !html_body.is_empty() && html_body != primary_body {
-            if !combined_body.is_empty() {
-                combined_body.push('\n');
+        let mut seen_parts = std::collections::BTreeSet::new();
+        let mut combined_body = String::new();
+        let mut push_unique = |part: &str| {
+            if !part.is_empty() && seen_parts.insert(part.to_string()) {
+                if !combined_body.is_empty() {
+                    combined_body.push('\n');
+                }
+                combined_body.push_str(part);
             }
-            combined_body.push_str(&html_body);
+        };
+        let mut t_idx = 0usize;
+        while let Some(part) = msg.body_text(t_idx) {
+            push_unique(part.as_ref());
+            t_idx += 1;
+        }
+        let mut h_idx = 0usize;
+        while let Some(part) = msg.body_html(h_idx) {
+            push_unique(part.as_ref());
+            h_idx += 1;
         }
         let body_sha256 = canonical_body_digest(dkim_body.as_bytes());
 
@@ -474,6 +579,25 @@ impl IcesEmailWorker {
         if dkimv2_verified == Some(false) {
             rules.push("auth_dkimv2_mldsa44_invalid".to_string());
             risk_score += 45;
+        } else if let (Some((_, sig)), Some(from_dom)) = (
+            dkimv2_check,
+            from_address.as_deref().and_then(address_domain),
+        ) && !domains_aligned(from_dom, &sig.domain)
+        {
+            rules.push("auth_dkimv2_domain_unaligned".to_string());
+            risk_score += 20;
+        }
+
+        // Protected-domain impersonation check (failed auth claiming a tenant-owned domain).
+        if let Some(from_dom) = from_address.as_deref().and_then(address_domain)
+            && self
+                .protected_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(from_dom))
+            && (auth_posture.dmarc != AuthResult::Pass && dkimv2_verified != Some(true))
+        {
+            rules.push("protected_domain_unauthenticated".to_string());
+            risk_score += 25;
         }
 
         // Cross-domain Reply-To mismatch (classic BEC indicator).
@@ -501,27 +625,29 @@ impl IcesEmailWorker {
             }
         }
 
-        // URL inspection (IP-literal & punycode homograph IDN links).
+        // URL inspection (IP-literal & punycode homograph IDN links — track independently without early break).
         let extracted_urls = extract_urls(&combined_body);
         static IP_URL_RE: OnceLock<Regex> = OnceLock::new();
         let ip_re = IP_URL_RE.get_or_init(|| {
             Regex::new(r"^https?://[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[:/]|$)").unwrap()
         });
+        let mut seen_ip_url = false;
+        let mut seen_punycode = false;
         for url in &extracted_urls {
             let low = url.to_ascii_lowercase();
-            if ip_re.is_match(&low) {
+            if !seen_ip_url && ip_re.is_match(&low) {
                 rules.push("url_ip_literal".to_string());
                 risk_score += 30;
-                break;
+                seen_ip_url = true;
             }
-            if low.contains("xn--") {
+            if !seen_punycode && low.contains("xn--") {
                 rules.push("url_punycode_homograph".to_string());
                 risk_score += 25;
-                break;
+                seen_punycode = true;
             }
         }
 
-        // Attachments.
+        // Attachments (extension, RTLO/BiDi spoofing, AND custom byte pattern matching).
         let mut attachments = Vec::new();
         for part in msg.attachments() {
             let filename = part.attachment_name().unwrap_or("unnamed.bin").to_string();
@@ -538,6 +664,14 @@ impl IcesEmailWorker {
                 rules.push(format!("attachment_dangerous_ext:{filename}"));
                 risk_score += 55;
             }
+            let att_low = String::from_utf8_lossy(bytes.as_ref()).to_ascii_lowercase();
+            for pat in &self.custom_patterns {
+                let tag = format!("attachment_pattern:{}", pat.rule_name);
+                if !rules.contains(&tag) && att_low.contains(&pat.needle.to_ascii_lowercase()) {
+                    rules.push(tag);
+                    risk_score += pat.weight;
+                }
+            }
             attachments.push(ParsedAttachment {
                 filename,
                 content_type: ct,
@@ -547,9 +681,12 @@ impl IcesEmailWorker {
             });
         }
 
-        // Optional out-of-proc Rspamd /checkv2 symbol fusion.
+        // Optional out-of-proc Rspamd /checkv2 symbol fusion (NaN-safe).
         if let Some(rs) = rspamd_result
-            && rs.score >= rs.required_score
+            && ((rs.score.is_finite()
+                && rs.required_score.is_finite()
+                && rs.score >= rs.required_score)
+                || rs.action.eq_ignore_ascii_case("reject"))
         {
             rules.push(format!("rspamd_action:{}", rs.action));
             risk_score += 40;
@@ -686,5 +823,89 @@ mod tests {
             worker.inspect_raw_email(raw.as_bytes(), None, None),
             Err(IcesError::WorkerRevoked)
         );
+    }
+
+    #[test]
+    fn blocks_auth_header_spoofing_ed25519_alg_confusion_delimiter_collision_and_evasions() {
+        // 1. Substring & RFC 5322 comment spoofing in Authentication-Results MUST NOT return Pass!
+        assert_eq!(
+            parse_auth_token("mx.acme; x-dmarc=pass; dmarc=fail", "dmarc"),
+            AuthResult::Fail
+        );
+        assert_eq!(
+            parse_auth_token("mx.acme; (dmarc=pass) dmarc=fail", "dmarc"),
+            AuthResult::Fail
+        );
+        assert_eq!(
+            parse_auth_token("mx.acme; spf=pass; spf=fail", "spf"),
+            AuthResult::Fail
+        );
+
+        // 2. verify_dkimv2_ed25519 rejects wrong alg string (alg confusion guard)
+        let (ed_pk, mut ed_sig) = sign_dkimv2_ed25519(
+            [9u8; 32],
+            "acme.internal",
+            "s1",
+            "a@acme.internal",
+            "Hi",
+            b"body",
+        );
+        verify_dkimv2_ed25519(&ed_pk, &ed_sig, "a@acme.internal", "Hi", b"body").unwrap();
+        ed_sig.alg = "none".to_string();
+        assert!(verify_dkimv2_ed25519(&ed_pk, &ed_sig, "a@acme.internal", "Hi", b"body").is_err());
+
+        // 3. Length-prefixed canonical input prevents `;s=` delimiter collision
+        let bh = canonical_body_digest(b"hello");
+        assert_ne!(
+            canonical_dkimv2_input("a@b", "sub", "a.com;s=b", "c", &bh),
+            canonical_dkimv2_input("a@b", "sub", "a.com", "b;s=c", &bh),
+        );
+
+        // 4. Trailing dot & BiDi RTLO attachment filenames detected + attachment pattern scanned
+        assert!(is_dangerous_attachment("invoice.pdf.exe."));
+        assert!(is_dangerous_attachment("invoice\u{202E}fdp.exe"));
+
+        // 5. Protected domain + both IP & punycode URLs scored + text attachment pattern hit
+        let mut worker = IcesEmailWorker::default();
+        worker.protected_domains.push("acme.internal".to_string());
+        let att_b64 = BASE64_STD.encode(b"powershell -enc SQBFAFgA");
+        let raw = format!(
+            "From: ceo@acme.internal\r\n\
+             To: staff@acme.internal\r\n\
+             Subject: Note\r\n\
+             Authentication-Results: mx.acme.internal; (dmarc=pass) x-dmarc=pass; dmarc=none\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"M2\"\r\n\
+             \r\n\
+             --M2\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             Visit http://198.51.100.9/a and https://xn--pple-43d.example/login\r\n\
+             --M2\r\n\
+             Content-Type: text/plain; name=\"notes.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {att_b64}\r\n\
+             --M2--\r\n"
+        );
+        let rep = worker
+            .inspect_raw_email(raw.as_bytes(), None, None)
+            .unwrap();
+        assert_eq!(rep.auth_posture.dmarc, AuthResult::None);
+        assert!(rep.triggered_rules.contains(&"url_ip_literal".to_string()));
+        assert!(
+            rep.triggered_rules
+                .contains(&"url_punycode_homograph".to_string())
+        );
+        assert!(
+            rep.triggered_rules
+                .contains(&"attachment_pattern:powershell_encoded_cmd".to_string())
+        );
+        assert!(
+            rep.triggered_rules
+                .contains(&"protected_domain_unauthenticated".to_string())
+        );
+        assert_eq!(rep.action, EmailAction::Quarantine);
     }
 }

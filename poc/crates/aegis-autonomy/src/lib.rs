@@ -164,7 +164,10 @@ impl PolicyAutonomyController {
                 to: AutonomyState::Simulate,
             });
         }
-        if !ev.ocsf_24h_replay_coverage_pct.is_finite() {
+        if !ev.ocsf_24h_replay_coverage_pct.is_finite()
+            || ev.ocsf_24h_replay_coverage_pct < 0.0
+            || ev.ocsf_24h_replay_coverage_pct > 100.0
+        {
             return Err(AutonomyError::InvalidMetric("ocsf_24h_replay_coverage_pct"));
         }
         if !ev.schema_and_signature_valid {
@@ -529,8 +532,7 @@ pub struct AofDetection {
 pub fn detect_hostile_aof_signals(events: &[OcsfEvent]) -> Vec<AofDetection> {
     let mut out = Vec::new();
     let mut http_err_by_src: BTreeMap<&str, Vec<&OcsfEvent>> = BTreeMap::new();
-    let mut classes_by_src: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
-    let mut uids_by_src: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut chain_events_by_src: BTreeMap<&str, Vec<&OcsfEvent>> = BTreeMap::new();
     let mut assets_by_ja4: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut uids_by_ja4: BTreeMap<&str, Vec<String>> = BTreeMap::new();
 
@@ -545,14 +547,12 @@ pub fn detect_hostile_aof_signals(events: &[OcsfEvent]) -> Vec<AofDetection> {
                 evidence_event_uids: vec![ev.event_uid.clone()],
             });
         }
-        classes_by_src
-            .entry(ev.src_ip.as_str())
-            .or_default()
-            .insert(ev.class_uid);
-        uids_by_src
-            .entry(ev.src_ip.as_str())
-            .or_default()
-            .push(ev.event_uid.clone());
+        if matches!(ev.class_uid, 4001 | 4003 | 4002 | 3002) {
+            chain_events_by_src
+                .entry(ev.src_ip.as_str())
+                .or_default()
+                .push(ev);
+        }
 
         if ev.class_uid == 4002 && matches!(ev.http_status, Some(400 | 403 | 500)) {
             http_err_by_src
@@ -572,25 +572,48 @@ pub fn detect_hostile_aof_signals(events: &[OcsfEvent]) -> Vec<AofDetection> {
         }
     }
 
-    // Compressed recon-to-exploit chaining across network (4001/4003), HTTP (4002), and Auth (3002).
-    for (src, classes) in classes_by_src {
-        if classes.contains(&4001) && classes.contains(&4002) && classes.contains(&3002) {
+    // Compressed recon-to-exploit chaining across network/DNS (4001/4003), HTTP (4002), and Auth (3002)
+    // within a compressed 600s (10-minute) sliding window per ADR 0004 §6.
+    for (src, mut evs) in chain_events_by_src {
+        evs.sort_by_key(|e| e.timestamp_s);
+        let mut start = 0usize;
+        let mut matched_uids: Option<Vec<String>> = None;
+        for end in 0..evs.len() {
+            while evs[end].timestamp_s.saturating_sub(evs[start].timestamp_s) > 600 {
+                start += 1;
+            }
+            let slice = &evs[start..=end];
+            let has_recon = slice
+                .iter()
+                .any(|e| e.class_uid == 4001 || e.class_uid == 4003);
+            let has_http = slice.iter().any(|e| e.class_uid == 4002);
+            let has_auth = slice.iter().any(|e| e.class_uid == 3002);
+            if has_recon && has_http && has_auth {
+                matched_uids = Some(slice.iter().map(|e| e.event_uid.clone()).collect());
+                break;
+            }
+        }
+        if let Some(evidence_event_uids) = matched_uids {
             out.push(AofDetection {
                 signal_family: "compressed_recon_to_exploit_chaining".to_string(),
                 source_key: src.to_string(),
-                evidence_event_uids: uids_by_src.remove(src).unwrap_or_default(),
+                evidence_event_uids,
             });
         }
     }
 
-    // LLM iterative self-correction loop: >= 5 HTTP 400/403/500 mutations within 60 seconds.
+    // LLM iterative self-correction loop: any sliding window of >= 5 HTTP 400/403/500 mutations within 60 seconds.
+    // Using a sliding window prevents an attacker from evading detection via an earlier isolated 403 error.
     for (src, mut errs) in http_err_by_src {
         errs.sort_by_key(|e| e.timestamp_s);
-        if errs.len() >= 5 && (errs[errs.len() - 1].timestamp_s - errs[0].timestamp_s) <= 60 {
+        if let Some(burst) = errs
+            .windows(5)
+            .find(|w| w[4].timestamp_s.saturating_sub(w[0].timestamp_s) <= 60)
+        {
             out.push(AofDetection {
                 signal_family: "llm_iterative_self_correction_loop".to_string(),
                 source_key: src.to_string(),
-                evidence_event_uids: errs.into_iter().map(|e| e.event_uid.clone()).collect(),
+                evidence_event_uids: burst.iter().map(|e| e.event_uid.clone()).collect(),
             });
         }
     }
@@ -689,7 +712,7 @@ impl VirtualPatch {
                     self.draining_started_at_s = Some(now_s);
                     return Ok(VirtualPatchTickOutcome::EnteredDraining);
                 }
-                if now_s - self.created_at_s >= max_ttl_s {
+                if now_s.saturating_sub(self.created_at_s) >= max_ttl_s {
                     // Never drop silently when vulnerable assets remain!
                     let ticket = format!(
                         "ESC-{}: max_ttl {}d expired with {} vulnerable assets remaining",
@@ -710,8 +733,13 @@ impl VirtualPatch {
                         ),
                     });
                 }
+                if let Some((RetireProbeTargetMode::ArmedDrainingRule, _, _)) = pre_retire_probe {
+                    return Err(AutonomyError::TautologicalProbe(
+                        "cannot run pre-retirement probe directly through armed DRAINING rule; use staging replica or canary stepped to SIMULATE".to_string(),
+                    ));
+                }
                 let started = self.draining_started_at_s.unwrap_or(now_s);
-                let elapsed = (now_s - started).max(0);
+                let elapsed = now_s.saturating_sub(started).max(0);
                 if elapsed < grace_s {
                     let remaining_hours = ((grace_s - elapsed) + 3_599) as u64 / 3_600;
                     return Ok(VirtualPatchTickOutcome::StayDraining { remaining_hours });
@@ -1085,6 +1113,105 @@ mod tests {
         assert!(
             aof.iter()
                 .any(|d| d.signal_family == "parallel_multi_agent_fan_out")
+        );
+
+        // Regression: earlier isolated HTTP 403 at t-3600 MUST NOT mask a 5-event burst inside 60s!
+        let mut padded_burst = vec![OcsfEvent {
+            event_uid: "e-decoy-old".into(),
+            class_uid: 4002,
+            ocsf_version: "1.9.0".into(),
+            schema_epoch: 1,
+            timestamp_s: now - 3600,
+            asset_uid: "srv-1".into(),
+            src_ip: "203.0.113.55".into(),
+            action: "GET".into(),
+            severity: "LOW".into(),
+            summary: "early isolated 403".into(),
+            http_status: Some(403),
+            known_malicious: false,
+            tool_name: None,
+            ja4: None,
+        }];
+        for i in 0..5 {
+            padded_burst.push(OcsfEvent {
+                event_uid: format!("e-burst-{i}"),
+                class_uid: 4002,
+                ocsf_version: "1.9.0".into(),
+                schema_epoch: 1,
+                timestamp_s: now - 10 + i,
+                asset_uid: "srv-1".into(),
+                src_ip: "203.0.113.55".into(),
+                action: "POST".into(),
+                severity: "HIGH".into(),
+                summary: "mutated payload".into(),
+                http_status: Some(403),
+                known_malicious: true,
+                tool_name: None,
+                ja4: None,
+            });
+        }
+        let burst_hits = detect_hostile_aof_signals(&padded_burst);
+        assert!(
+            burst_hits
+                .iter()
+                .any(|d| d.signal_family == "llm_iterative_self_correction_loop")
+        );
+
+        // Events spread > 600s apart do NOT falsely fire compressed recon-to-exploit chaining
+        let slow = vec![
+            OcsfEvent {
+                event_uid: "s1".into(),
+                class_uid: 4001,
+                ocsf_version: "1.9.0".into(),
+                schema_epoch: 1,
+                timestamp_s: now - 5000,
+                asset_uid: "srv-1".into(),
+                src_ip: "203.0.113.88".into(),
+                action: "SCAN".into(),
+                severity: "LOW".into(),
+                summary: "old connect".into(),
+                http_status: None,
+                known_malicious: false,
+                tool_name: None,
+                ja4: None,
+            },
+            OcsfEvent {
+                event_uid: "s2".into(),
+                class_uid: 4002,
+                ocsf_version: "1.9.0".into(),
+                schema_epoch: 1,
+                timestamp_s: now - 2500,
+                asset_uid: "srv-1".into(),
+                src_ip: "203.0.113.88".into(),
+                action: "GET".into(),
+                severity: "LOW".into(),
+                summary: "mid http".into(),
+                http_status: Some(200),
+                known_malicious: false,
+                tool_name: None,
+                ja4: None,
+            },
+            OcsfEvent {
+                event_uid: "s3".into(),
+                class_uid: 3002,
+                ocsf_version: "1.9.0".into(),
+                schema_epoch: 1,
+                timestamp_s: now,
+                asset_uid: "srv-1".into(),
+                src_ip: "203.0.113.88".into(),
+                action: "LOGIN".into(),
+                severity: "LOW".into(),
+                summary: "later login".into(),
+                http_status: None,
+                known_malicious: false,
+                tool_name: None,
+                ja4: None,
+            },
+        ];
+        assert!(
+            !detect_hostile_aof_signals(&slow)
+                .iter()
+                .any(|d| d.signal_family == "compressed_recon_to_exploit_chaining")
         );
     }
 
