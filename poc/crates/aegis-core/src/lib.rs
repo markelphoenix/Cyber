@@ -493,6 +493,36 @@ impl WebAuthnPublicKey {
             }
         }
     }
+
+    /// Canonical counter key identifying this enrolled credential for W3C WebAuthn Level 3 §7.2
+    /// monotonic `signCount` tracking.
+    ///
+    /// Length-prefixes normalized `approver_id` (`trim` + ASCII lowercase) and binds the algorithm
+    /// and canonical base64 public key rather than unsigned outer `assertion.credential_id`, so a
+    /// caller cannot bypass anti-cloning checks by changing `approver_id` casing or omitting
+    /// `credential_id`.
+    pub fn counter_key(&self, approver_id: &str) -> String {
+        let normalized = approver_id.trim().to_ascii_lowercase();
+        match self {
+            Self::Es256 { public_key_b64, .. } => {
+                format!("{}:{normalized}:es256:{public_key_b64}", normalized.len())
+            }
+            Self::Ed25519 { public_key_b64, .. } => {
+                format!("{}:{normalized}:ed25519:{public_key_b64}", normalized.len())
+            }
+        }
+    }
+}
+
+fn validate_sign_count_monotonic(stored: u32, new_count: u32) -> Result<(), CoreError> {
+    // W3C WebAuthn Level 3 §7.2 step 21: if either stored or new_count is nonzero, require strict
+    // monotonic increase (`new_count > stored`); permit `0 -> 0` for counterless authenticators.
+    if (stored > 0 || new_count > 0) && new_count <= stored {
+        return Err(CoreError::InvalidWebAuthnAssertion(format!(
+            "WebAuthn signCount replay/regression detected (stored={stored}, got={new_count}; possible cloned authenticator)"
+        )));
+    }
+    Ok(())
 }
 
 /// Relying-party WebAuthn Level 3 cryptographic verification policy with enrolled approver keys.
@@ -506,6 +536,10 @@ pub struct WebAuthnVerifierPolicy {
     /// Map of normalized `approver_id` (trimmed ASCII lowercase) to enrolled hardware keys
     /// (supports multiple keys per approver for ADR 0007 §8 primary + offline backup passkeys).
     pub enrolled_keys: BTreeMap<String, Vec<WebAuthnPublicKey>>,
+    /// Persisted last-verified `authenticatorData.signCount` per enrolled credential key
+    /// (W3C WebAuthn Level 3 §7.2 anti-cloning monotonic counter).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sign_counts: BTreeMap<String, u32>,
 }
 
 impl WebAuthnVerifierPolicy {
@@ -514,12 +548,104 @@ impl WebAuthnVerifierPolicy {
             rp_id: rp_id.into(),
             expected_origin: expected_origin.into(),
             enrolled_keys: BTreeMap::new(),
+            sign_counts: BTreeMap::new(),
         }
     }
 
     pub fn enroll(&mut self, approver_id: &str, key: WebAuthnPublicKey) {
         let normalized = approver_id.trim().to_ascii_lowercase();
         self.enrolled_keys.entry(normalized).or_default().push(key);
+    }
+
+    /// Returns the last stored `signCount` for `credential_key`, or `0` if none has been recorded.
+    pub fn stored_sign_count(&self, credential_key: &str) -> u32 {
+        self.sign_counts.get(credential_key).copied().unwrap_or(0)
+    }
+
+    /// Enforces W3C WebAuthn Level 3 §7.2 monotonic anti-cloning `signCount` progression for
+    /// `credential_key`.
+    ///
+    /// If `stored > 0 || new_count > 0`, requires `new_count > stored` and persists `new_count`.
+    /// Permits `0 -> 0` for authenticators that do not maintain a signature counter.
+    pub fn check_and_update_sign_count(
+        &mut self,
+        credential_key: &str,
+        new_count: u32,
+    ) -> Result<u32, CoreError> {
+        if credential_key.trim().is_empty() {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "credential_key must not be empty".to_string(),
+            ));
+        }
+        let stored = self.stored_sign_count(credential_key);
+        validate_sign_count_monotonic(stored, new_count)?;
+        if new_count > 0 {
+            self.sign_counts
+                .insert(credential_key.to_string(), new_count);
+        }
+        Ok(new_count)
+    }
+
+    /// Cryptographically verifies `assertion` against enrolled credentials AND enforces monotonic
+    /// `signCount` progression per W3C WebAuthn Level 3 §7.2.
+    ///
+    /// Cryptographic verification completes before reading/updating `sign_counts`, so forged
+    /// assertions cannot poison stored counters.
+    pub fn verify_assertion_monotonic(
+        &mut self,
+        assertion: &WebAuthnAssertion,
+        expected_action_hash: &Digest,
+    ) -> Result<u32, CoreError> {
+        let (counter_key, sign_count) = {
+            let (matched_key, sign_count) =
+                assertion.verify_with_policy_matched(expected_action_hash, self)?;
+            (matched_key.counter_key(&assertion.approver_id), sign_count)
+        };
+        self.check_and_update_sign_count(&counter_key, sign_count)
+    }
+
+    /// Atomically verifies `>= required` distinct enrolled approvers signed `expected_action_hash`
+    /// with hardware-bound WebAuthn L3 (`UP=1, UV=1, BE=0, BS=0`) AND monotonic `signCount`.
+    ///
+    /// Staged counter updates are committed to `sign_counts` **only** when quorum is met, so a
+    /// failed quorum attempt does not prematurely consume valid approvers' counters.
+    pub fn verify_quorum_monotonic(
+        &mut self,
+        assertions: &[WebAuthnAssertion],
+        expected_action_hash: &Digest,
+        required: usize,
+    ) -> Result<usize, CoreError> {
+        let mut distinct = BTreeSet::new();
+        let mut pending: BTreeMap<String, u32> = BTreeMap::new();
+        for assertion in assertions {
+            let normalized = assertion.approver_id.trim().to_ascii_lowercase();
+            if distinct.contains(&normalized) {
+                continue;
+            }
+            if let Ok((matched_key, sign_count)) =
+                assertion.verify_with_policy_matched(expected_action_hash, self)
+            {
+                let counter_key = matched_key.counter_key(&assertion.approver_id);
+                let stored = pending
+                    .get(&counter_key)
+                    .copied()
+                    .unwrap_or_else(|| self.stored_sign_count(&counter_key));
+                if validate_sign_count_monotonic(stored, sign_count).is_ok() {
+                    if sign_count > 0 {
+                        pending.insert(counter_key, sign_count);
+                    }
+                    distinct.insert(normalized);
+                }
+            }
+        }
+        if distinct.len() < required {
+            return Err(CoreError::InsufficientQuorum {
+                required,
+                got: distinct.len(),
+            });
+        }
+        self.sign_counts.extend(pending);
+        Ok(distinct.len())
     }
 }
 
@@ -905,12 +1031,11 @@ impl WebAuthnAssertion {
         Ok(sign_count)
     }
 
-    /// Cryptographically verifies this assertion against an approver's enrolled credential(s) in `policy`.
-    pub fn verify_with_policy(
+    fn verify_with_policy_matched<'a>(
         &self,
         expected_action_hash: &Digest,
-        policy: &WebAuthnVerifierPolicy,
-    ) -> Result<u32, CoreError> {
+        policy: &'a WebAuthnVerifierPolicy,
+    ) -> Result<(&'a WebAuthnPublicKey, u32), CoreError> {
         let normalized = self.approver_id.trim().to_ascii_lowercase();
         let matched_keys: Vec<&WebAuthnPublicKey> = policy
             .enrolled_keys
@@ -944,11 +1069,21 @@ impl WebAuthnAssertion {
                 &policy.expected_origin,
                 key,
             ) {
-                Ok(sign_count) => return Ok(sign_count),
+                Ok(sign_count) => return Ok((key, sign_count)),
                 Err(err) => last_err = err,
             }
         }
         Err(last_err)
+    }
+
+    /// Cryptographically verifies this assertion against an approver's enrolled credential(s) in `policy`.
+    pub fn verify_with_policy(
+        &self,
+        expected_action_hash: &Digest,
+        policy: &WebAuthnVerifierPolicy,
+    ) -> Result<u32, CoreError> {
+        self.verify_with_policy_matched(expected_action_hash, policy)
+            .map(|(_, sign_count)| sign_count)
     }
 }
 
@@ -2088,6 +2223,241 @@ mod tests {
         es_alice_upper.approver_id = " ALICE ".into();
         assert!(
             verify_webauthn_quorum(&[es_ok, es_alice_upper], &action_hash, 2, &mixed_policy)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn enforces_webauthn_l3_monotonic_sign_count_anti_cloning() {
+        let rp_id = "acme.internal";
+        let origin = "https://console.acme.internal";
+        let action_hash = Digest::compute(DigestAlgorithm::Sha256, b"approve-l3-recovery");
+
+        let alice_primary_sk = P256SigningKey::from_bytes(&[0x41u8; 32].into()).unwrap();
+        let alice_primary_pk = WebAuthnPublicKey::from_p256_verifying_key(
+            alice_primary_sk.verifying_key(),
+            Some("yk-alice-primary".into()),
+        );
+        let alice_backup_sk = Ed25519SigningKey::from_bytes(&[0x42u8; 32]);
+        let alice_backup_pk = WebAuthnPublicKey::from_ed25519_verifying_key(
+            &alice_backup_sk.verifying_key(),
+            Some("yk-alice-backup".into()),
+        );
+        let bob_sk = Ed25519SigningKey::from_bytes(&[0x43u8; 32]);
+        let bob_pk = WebAuthnPublicKey::from_ed25519_verifying_key(&bob_sk.verifying_key(), None);
+
+        let mut policy = WebAuthnVerifierPolicy::new(rp_id, origin);
+        policy.enroll("alice", alice_primary_pk.clone());
+        policy.enroll("bob", bob_pk.clone());
+
+        // Low-level helper rejects empty/whitespace credential keys.
+        assert!(policy.check_and_update_sign_count("", 1).is_err());
+        assert!(policy.check_and_update_sign_count("   ", 0).is_err());
+
+        // Permit 0 -> 0 for authenticators that do not maintain a signature counter (W3C WebAuthn §7.2).
+        let alice_zero_a = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            0,
+            Some("yk-alice-primary".into()),
+            &alice_primary_sk,
+        );
+        let alice_zero_b = alice_zero_a.clone();
+        let primary_key = alice_primary_pk.counter_key("alice");
+        assert_eq!(policy.stored_sign_count(&primary_key), 0);
+        assert_eq!(
+            policy
+                .verify_assertion_monotonic(&alice_zero_a, &action_hash)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            policy
+                .verify_assertion_monotonic(&alice_zero_b, &action_hash)
+                .unwrap(),
+            0
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 0);
+        // Empty sign_counts is omitted from serialized JSON for backwards compatibility.
+        let empty_json = serde_json::to_value(&policy).unwrap();
+        assert!(empty_json.get("sign_counts").is_none());
+
+        // Transition 0 -> 5 succeeds and updates stored counter.
+        let alice_5 = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            5,
+            Some("yk-alice-primary".into()),
+            &alice_primary_sk,
+        );
+        assert_eq!(
+            policy
+                .verify_assertion_monotonic(&alice_5, &action_hash)
+                .unwrap(),
+            5
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 5);
+
+        // Replay (5 -> 5), regression (5 -> 4), and downgrade-to-zero (5 -> 0) MUST all fail.
+        assert!(
+            policy
+                .verify_assertion_monotonic(&alice_5, &action_hash)
+                .is_err()
+        );
+        // Bypass attempt: omit unsigned outer credential_id & alter approver_id casing/whitespace.
+        let mut alice_5_stripped = alice_5.clone();
+        alice_5_stripped.credential_id = None;
+        alice_5_stripped.approver_id = "  ALICE ".into();
+        assert!(
+            policy
+                .verify_assertion_monotonic(&alice_5_stripped, &action_hash)
+                .is_err()
+        );
+        let alice_4 = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            4,
+            Some("yk-alice-primary".into()),
+            &alice_primary_sk,
+        );
+        assert!(
+            policy
+                .verify_assertion_monotonic(&alice_4, &action_hash)
+                .is_err()
+        );
+        assert!(
+            policy
+                .verify_assertion_monotonic(&alice_zero_a, &action_hash)
+                .is_err()
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 5);
+
+        // Forged assertion with u32::MAX MUST fail signature check and NOT poison stored signCount.
+        let mut forged_max = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            u32::MAX,
+            Some("yk-alice-primary".into()),
+            &alice_primary_sk,
+        );
+        forged_max.signature_b64 = BASE64_STD.encode([0xAAu8; 64]);
+        assert!(
+            policy
+                .verify_assertion_monotonic(&forged_max, &action_hash)
+                .is_err()
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 5);
+
+        // Adding a backup key preserves primary counter and tracks the backup key independently.
+        policy.enroll("alice", alice_backup_pk.clone());
+        assert_eq!(policy.stored_sign_count(&primary_key), 5);
+        let alice_backup_1 = WebAuthnAssertion::sign_ed25519(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            1,
+            Some("yk-alice-backup".into()),
+            &alice_backup_sk,
+        );
+        assert_eq!(
+            policy
+                .verify_assertion_monotonic(&alice_backup_1, &action_hash)
+                .unwrap(),
+            1
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 5);
+        assert_eq!(
+            policy.stored_sign_count(&alice_backup_pk.counter_key("alice")),
+            1
+        );
+
+        // Atomic quorum check: failed quorum (Alice replayed at 5, Bob fresh at 2) does NOT consume Bob's counter.
+        let bob_2 = WebAuthnAssertion::sign_ed25519(
+            "bob",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            2,
+            None,
+            &bob_sk,
+        );
+        assert_eq!(
+            policy.verify_quorum_monotonic(&[alice_5.clone(), bob_2.clone()], &action_hash, 2),
+            Err(CoreError::InsufficientQuorum {
+                required: 2,
+                got: 1,
+            })
+        );
+        assert_eq!(policy.stored_sign_count(&bob_pk.counter_key("bob")), 0);
+
+        // Valid dual quorum (Alice at 6, Bob at 2) commits both counters atomically.
+        let alice_6 = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            6,
+            Some("yk-alice-primary".into()),
+            &alice_primary_sk,
+        );
+        assert_eq!(
+            policy
+                .verify_quorum_monotonic(&[alice_6.clone(), bob_2.clone()], &action_hash, 2)
+                .unwrap(),
+            2
+        );
+        assert_eq!(policy.stored_sign_count(&primary_key), 6);
+        assert_eq!(policy.stored_sign_count(&bob_pk.counter_key("bob")), 2);
+
+        // JSON round-trip preserves sign_counts and still blocks replay after reload.
+        let serialized = serde_json::to_string(&policy).unwrap();
+        let mut reloaded: WebAuthnVerifierPolicy = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            reloaded.verify_quorum_monotonic(&[alice_6, bob_2], &action_hash, 2),
+            Err(CoreError::InsufficientQuorum {
+                required: 2,
+                got: 0,
+            })
+        );
+
+        // u32::MAX saturation: advancing to u32::MAX succeeds, subsequent u32::MAX or 0 wraparound fails.
+        assert_eq!(
+            reloaded
+                .check_and_update_sign_count(&primary_key, u32::MAX)
+                .unwrap(),
+            u32::MAX
+        );
+        assert!(
+            reloaded
+                .check_and_update_sign_count(&primary_key, u32::MAX)
+                .is_err()
+        );
+        assert!(
+            reloaded
+                .check_and_update_sign_count(&primary_key, 0)
                 .is_err()
         );
     }

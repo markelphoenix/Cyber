@@ -137,7 +137,8 @@ fn canonical_body_digest(body_bytes: &[u8]) -> Digest {
     Digest::compute(DigestAlgorithm::Sha256, &normalized)
 }
 
-/// Signs canonical email metadata + body hash with `FIPS 204` `ML-DSA-44` (`2,420 B` signature).
+/// Signs canonical email metadata + body hash with OS-CSPRNG-hedged `FIPS 204` `ML-DSA-44`
+/// (`2,420 B` signature, `getrandom` per FIPS 204 §5.2).
 pub fn sign_dkimv2_mldsa44(
     seed: [u8; 32],
     domain: &str,
@@ -146,11 +147,59 @@ pub fn sign_dkimv2_mldsa44(
     subject: &str,
     body_bytes: &[u8],
 ) -> Result<(ml_dsa_44::PublicKey, DkimV2Signature), IcesError> {
+    let mut hedging_seed = [0u8; 32];
+    getrandom::fill(&mut hedging_seed).map_err(|e| {
+        IcesError::DkimVerificationFailed(format!("OS CSPRNG entropy failed for ML-DSA-44: {e}"))
+    })?;
+    sign_dkimv2_mldsa44_with_hedging_seed(
+        seed,
+        domain,
+        selector,
+        from,
+        subject,
+        body_bytes,
+        hedging_seed,
+    )
+}
+
+/// Deterministic `ML-DSA-44` DKIMv2 signing helper **strictly for reproducible test vectors**.
+///
+/// Production callers MUST use [`sign_dkimv2_mldsa44`], which draws fresh 32-byte OS CSPRNG
+/// hedging entropy per signature (FIPS 204 §5.2 fault/side-channel defense).
+pub fn sign_dkimv2_mldsa44_deterministic_for_test_vector(
+    seed: [u8; 32],
+    domain: &str,
+    selector: &str,
+    from: &str,
+    subject: &str,
+    body_bytes: &[u8],
+    hedging_seed: [u8; 32],
+) -> Result<(ml_dsa_44::PublicKey, DkimV2Signature), IcesError> {
+    sign_dkimv2_mldsa44_with_hedging_seed(
+        seed,
+        domain,
+        selector,
+        from,
+        subject,
+        body_bytes,
+        hedging_seed,
+    )
+}
+
+fn sign_dkimv2_mldsa44_with_hedging_seed(
+    seed: [u8; 32],
+    domain: &str,
+    selector: &str,
+    from: &str,
+    subject: &str,
+    body_bytes: &[u8],
+    hedging_seed: [u8; 32],
+) -> Result<(ml_dsa_44::PublicKey, DkimV2Signature), IcesError> {
     let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&seed);
     let body_hash = canonical_body_digest(body_bytes);
     let input = canonical_dkimv2_input(from, subject, domain, selector, &body_hash);
     let sig = sk
-        .try_sign_with_seed(&[0u8; 32], &input, DKIMV2_CONTEXT)
+        .try_sign_with_seed(&hedging_seed, &input, DKIMV2_CONTEXT)
         .map_err(|e| IcesError::DkimVerificationFailed(e.to_string()))?;
     debug_assert_eq!(sig.len(), ml_dsa_44::SIG_LEN);
     Ok((
@@ -922,5 +971,79 @@ mod tests {
                 .contains(&"protected_domain_unauthenticated".to_string())
         );
         assert_eq!(rep.action, EmailAction::Quarantine);
+    }
+
+    #[test]
+    fn default_dkimv2_mldsa44_signing_is_os_csprng_hedged_and_helper_is_deterministic() {
+        let seed = [0x2Au8; 32];
+        let body = b"Quarterly board deck is ready.\r\n";
+
+        let (pk1, s1) = sign_dkimv2_mldsa44(
+            seed,
+            "acme.internal",
+            "pqc2026",
+            "cfo@acme.internal",
+            "Q4 Board Deck",
+            body,
+        )
+        .expect("first hedged mldsa44 sign");
+        let (pk2, s2) = sign_dkimv2_mldsa44(
+            seed,
+            "acme.internal",
+            "pqc2026",
+            "cfo@acme.internal",
+            "Q4 Board Deck",
+            body,
+        )
+        .expect("second hedged mldsa44 sign");
+
+        assert_eq!(decode_strict_base64(&s1.sig_b64).unwrap().len(), 2420);
+        assert_eq!(decode_strict_base64(&s2.sig_b64).unwrap().len(), 2420);
+        // FIPS 204 §5.2: fresh OS CSPRNG hedging entropy yields distinct signatures on identical input.
+        assert_ne!(s1.sig_b64, s2.sig_b64);
+        verify_dkimv2_mldsa44(&pk1, &s1, "cfo@acme.internal", "Q4 Board Deck", body).unwrap();
+        verify_dkimv2_mldsa44(&pk2, &s2, "cfo@acme.internal", "Q4 Board Deck", body).unwrap();
+        // Same key seed derives the same public key, so signatures cross-verify.
+        verify_dkimv2_mldsa44(&pk1, &s2, "cfo@acme.internal", "Q4 Board Deck", body).unwrap();
+
+        // Explicit test-vector helper produces reproducible 2,420 B ML-DSA-44 signatures.
+        let (dpk, d1) = sign_dkimv2_mldsa44_deterministic_for_test_vector(
+            seed,
+            "acme.internal",
+            "pqc2026",
+            "cfo@acme.internal",
+            "Q4 Board Deck",
+            body,
+            [0u8; 32],
+        )
+        .expect("first deterministic sign");
+        let (_, d2) = sign_dkimv2_mldsa44_deterministic_for_test_vector(
+            seed,
+            "acme.internal",
+            "pqc2026",
+            "cfo@acme.internal",
+            "Q4 Board Deck",
+            body,
+            [0u8; 32],
+        )
+        .expect("second deterministic sign");
+        let (_, d3) = sign_dkimv2_mldsa44_deterministic_for_test_vector(
+            seed,
+            "acme.internal",
+            "pqc2026",
+            "cfo@acme.internal",
+            "Q4 Board Deck",
+            body,
+            [0x55u8; 32],
+        )
+        .expect("distinct hedging seed deterministic sign");
+
+        assert_eq!(decode_strict_base64(&d1.sig_b64).unwrap().len(), 2420);
+        assert_eq!(decode_strict_base64(&d3.sig_b64).unwrap().len(), 2420);
+        verify_dkimv2_mldsa44(&dpk, &d1, "cfo@acme.internal", "Q4 Board Deck", body).unwrap();
+        verify_dkimv2_mldsa44(&dpk, &d3, "cfo@acme.internal", "Q4 Board Deck", body).unwrap();
+        assert_eq!(d1.sig_b64, d2.sig_b64);
+        assert_ne!(d1.sig_b64, d3.sig_b64);
+        assert_ne!(s1.sig_b64, d1.sig_b64);
     }
 }

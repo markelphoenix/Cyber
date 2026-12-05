@@ -536,15 +536,21 @@ pub fn render_progressive_status(
             kopia_locks_extended,
             drifted_hosts_gt_100ms
         ),
-        ProgressiveView::SecOpsPower => format!(
-            "CycloneDX 1.7 CBOM total={} priority={} safe={:.2}% (OCSF v1.9.0 / RFC 9162 Merkle / SPIFFE+WIMSE / NTS <=100ms drifted={}) kopia_extend_locks={} tee={:?}",
-            cbom.total_assets,
-            cbom.priority_assets_excl_ephemeral,
-            cbom.quantum_safe_priority_pct,
-            drifted_hosts_gt_100ms,
-            kopia_locks_extended,
-            profile_c_tee_verified
-        ),
+        ProgressiveView::SecOpsPower => {
+            let tee = match profile_c_tee_verified {
+                Some(true) => "verified",
+                Some(false) => "unverified",
+                None => "disabled",
+            };
+            format!(
+                "CycloneDX 1.7 CBOM total={} priority={} safe={:.2}% (OCSF v1.9.0 / RFC 9162 Merkle / SPIFFE+WIMSE / NTS <=100ms drifted={}) kopia_extend_locks={} tee={tee}",
+                cbom.total_assets,
+                cbom.priority_assets_excl_ephemeral,
+                cbom.quantum_safe_priority_pct,
+                drifted_hosts_gt_100ms,
+                kopia_locks_extended,
+            )
+        }
     };
 
     if view == ProgressiveView::Autopilot {
@@ -772,6 +778,24 @@ mod tests {
         let ap_one = render_progressive_status(ProgressiveView::Autopilot, &summary, true, 1, None)
             .expect("autopilot clean");
         assert!(ap_one.contains("1 laptop has a drifted clock"));
+
+        let secops_verified =
+            render_progressive_status(ProgressiveView::SecOpsPower, &summary, true, 0, Some(true))
+                .expect("secops verified");
+        assert!(secops_verified.ends_with(" tee=verified"));
+        assert!(!secops_verified.contains("Some("));
+
+        let secops_unverified =
+            render_progressive_status(ProgressiveView::SecOpsPower, &summary, true, 0, Some(false))
+                .expect("secops unverified");
+        assert!(secops_unverified.ends_with(" tee=unverified"));
+        assert!(!secops_unverified.contains("Some("));
+
+        let secops_disabled =
+            render_progressive_status(ProgressiveView::SecOpsPower, &summary, true, 0, None)
+                .expect("secops disabled");
+        assert!(secops_disabled.ends_with(" tee=disabled"));
+        assert!(!secops_disabled.contains("None"));
 
         let mut mdr = MdrPartnerConfig {
             partner_connector_id: "mdr-1".into(),

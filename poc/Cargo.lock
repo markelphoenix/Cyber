@@ -85,6 +85,7 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
  "fips204",
+ "getrandom 0.4.3",
  "mail-parser",
  "regex",
  "serde",
