@@ -26,7 +26,7 @@ AegisMesh v2 adopts a **Rust-first core workspace** (Edition `2024`, pinned **MS
 ```mermaid
 flowchart TB
     subgraph RUST["Rust-First Core Workspace (Edition 2024, MSRV 1.98.0)"]
-        SAFE["Safe crates: #![forbid(unsafe_code)] - aegis-mcpd, CaMeL Tainted<T>, Merkle recorder, ICES worker, ValidationRunner, Appliance launcher"]
+        SAFE["Safe crates: #![forbid(unsafe_code)] - aegis-mcpd, CaMeL Tainted&lt;T&gt;, Merkle recorder, ICES worker, ValidationRunner, Appliance launcher"]
         FFI["Narrow unsafe FFI crates: Win WESP/WFP, macOS staticlib bridge, Linux Landlock/seccomp"]
         CRYPTO["rustls v0.23.48 + aws-lc-rs v1.19.0 (AWS-LC-FIPS v4.0 #5595 / #5596)"]
         TUF["tough (Rust TUF client, wire-compatible with go-tuf)"]
@@ -93,7 +93,7 @@ AegisMesh v2 builds TLS (`rustls v0.23.48`) and cryptographic primitives on **`a
   - **Dynamic `#5595`:** **Linux + Windows** (**no Windows Debug builds** — release CRT/linking only).
   - **macOS:** **No `AWS-LC-FIPS` validation.** macOS endpoints rely on Apple CoreCrypto OS services where validated, or run non-FIPS development/commercial `aws-lc-sys` (`v0.48.0`) builds — **never claim `AWS-LC-FIPS` validation on macOS**.
 - **Build & API integration rules for federal profile (`--features fips`):**
-  1. Require **`aws-lc-sys >= 4.2.0`** minimum floor where linking system/baseline artifacts, and pre-build the exact validated FIPS library revision using `AWS_LC_FIPS_SYS_SYSTEM_DIR` and `AWS_LC_FIPS_SYS_USE_SYSTEM`. **Before cutting any federal build, verify the exact source commit revision and compiler flags against NIST Security Policy `140sp5595.pdf` / `140sp5596.pdf` Section 11.1.**
+  1. When linking pre-installed system artifacts via `AWS_LC_FIPS_SYS_SYSTEM_DIR` and `AWS_LC_FIPS_SYS_USE_SYSTEM` (or non-FIPS `AWS_LC_SYS_*`), note `aws-lc-sys` (`v0.48.0`) enforces pre-installed **`AWS-LC` C library `>= 4.2.0`** (`MINIMUM_AWS_LC_VERSION = "4.2.0"` in `aws/aws-lc-rs/builder/system_library.rs:521`) and `aws-lc-fips-sys` enforces **FIPS module version `>= 4`** (`MINIMUM_FIPS_VERSION = 4`, `fips-2025-09-12-lts`). **Before cutting any federal build, verify the exact source commit revision and compiler flags against NIST Security Policy `140sp5595.pdf` / `140sp5596.pdf` Section 11.1.**
   2. Use **`from_seed`** key construction for FIPS-compliant `ML-DSA` keypairs.
   3. Do **not** call `parsed_verify_digest_sig` for `ML-DSA` in FIPS mode — it returns `Unspecified` (use pure or pre-hash **`FIPS 204`** verification APIs only).
   4. Document and SHA-pin **`Go`** and **`Perl`** build-time host dependencies required by the `AWS-LC-FIPS` delocator / assembly pipeline inside ephemeral CI containers ([ADR 0006](0006-cicd-supply-chain-and-ai-spm.md)).
@@ -106,18 +106,20 @@ Every Rust build pipeline enforces four mandatory gates:
 1. **Deterministic lockfile builds:** Commit `Cargo.lock` for all workspace binaries and always build/test/release with **`--locked`**. Accelerate reproducible rebuilds across ephemeral runners with **`mozilla/sccache`** (`Apache-2.0`).
 2. **`cargo-deny 0.22.3` (`EmbarkStudios/cargo-deny`, `MIT OR Apache-2.0`):** Gate advisories, duplicate crate versions, unauthorized registries, and licenses against [ADR 0001](0001-licensing-boundary.md):
    - Allow `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, **`ISC`**, **`MIT-0`**, and **`OpenSSL`** (specifically preserving OpenSSL/SSLeay attribution notices required by `aws-lc-fips-sys`).
-   - Add explicit `[[licenses.clarify]]` blocks containing the exact **`u32` hex hash (`0x........`)** emitted by `cargo deny check licenses` for **all 9 published `temporalio-*` crates** from **`temporalio/sdk-rust v1.3.0`** (which declare `license = "non-standard"` in `Cargo.toml` metadata despite `MIT` root licensing). Reference template (`deny.toml`, planned for Track B):
+   - Add explicit `[[licenses.clarify]]` blocks pointing to **`path = "LICENSE.txt"`** (matching `[workspace.package] license-file = "LICENSE.txt"` in `temporalio/sdk-rust v1.3.0`; root `LICENSE` without `.txt` does not exist) with the exact **`u32` hex hash (`0x........`)** emitted by `cargo deny check licenses` for **all 9 published `temporalio-*` crates** (`temporalio-aws-s3driver`, `temporalio-client`, `temporalio-common`, `temporalio-common-wasm`, `temporalio-macros`, `temporalio-protos`, `temporalio-sdk`, `temporalio-sdk-core`, `temporalio-workflow`), which report `license = "non-standard"` in crates.io metadata despite `MIT` root licensing. Reference template (`deny.toml`, planned for Track B):
 
 ```toml
 [licenses]
 allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "MPL-2.0", "OpenSSL"]
 
-# Repeat for each of the 9 published temporalio-* crates in temporalio/sdk-rust v1.3.0;
-# replace 0x00000000 with the exact u32 hash printed by `cargo deny check licenses`.
+# Repeat for all 9 published temporalio-* crates in temporalio/sdk-rust v1.3.0:
+# temporalio-aws-s3driver, temporalio-client, temporalio-common, temporalio-common-wasm,
+# temporalio-macros, temporalio-protos, temporalio-sdk, temporalio-sdk-core, temporalio-workflow.
+# Replace 0x00000000 with the exact u32 hash printed by `cargo deny check licenses`.
 [[licenses.clarify]]
 name = "temporalio-sdk"
 expression = "MIT"
-license-files = [{ path = "LICENSE", hash = 0x00000000 }]
+license-files = [{ path = "LICENSE.txt", hash = 0x00000000 }]
 ```
 
 3. **`cargo-vet v0.10.4` (`mozilla/cargo-vet`, `MIT OR Apache-2.0`) — CRITICAL install rule:**

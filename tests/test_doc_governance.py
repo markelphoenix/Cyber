@@ -7,6 +7,7 @@ docs/rca-artex-missed-gap.md.
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -50,6 +51,8 @@ EXPECTED_ADR_0001_ROWS = 149
 EXPECTED_GENESIS_JCS_LEN = 1558
 EXPECTED_GENESIS_LEAF = "sha256:75edbf2843cb2155e4df4e39a7eb5533f57ba2d785bae2a8a05ea0b93f5e37d1"
 EXPECTED_GENESIS_NODE = "sha256:ea4495e642a44a5512342f9f2470ba7355311e923d55a644fc5c10c5a3060981"
+TURN10_REF_LEAF_HEX = "7e87cd62f4a6dbc2a399fe1591182e6c103c781dd7f90fce3cd6a66bea7b9434"
+TURN10_REF_NODE_HEX = "b59479b99b9432a85685634990d905a7e741f5ddcd202a190a68c047f8294145"
 
 SCHEMA_ADVR_PATH = REPO_ROOT / "docs/schemas/anti-deepfake-verification-record.schema.json"
 SCHEMA_MERKLE_PATH = REPO_ROOT / "docs/schemas/merkle-flight-recorder-entry.schema.json"
@@ -130,14 +133,15 @@ def _extract_fenced_blocks(text: str, lang: str) -> list[tuple[int, str]]:
 
 def _github_slug(heading: str) -> str:
     """Approximate GitHub-flavored Markdown heading anchor slugification."""
-    # Strip inline markdown links [text](url) -> text and emphasis/backticks.
+    # Strip inline markdown links [text](url) -> text and emphasis/backticks (preserving literal '_').
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
-    s = s.replace("`", "").replace("*", "").replace("_", "")
+    s = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", s)
+    s = s.replace("`", "").replace("*", "")
     s = s.strip().lower()
-    # Keep unicode letters/digits, spaces, and hyphens (GitHub strips punctuation).
+    # Keep unicode letters/digits, underscores, spaces, and hyphens (matching github-slugger).
     out_chars: list[str] = []
     for ch in s:
-        if ch.isalnum() or ch in (" ", "-"):
+        if ch.isalnum() or ch in (" ", "-", "_"):
             out_chars.append(ch)
     slug = "".join(out_chars).replace(" ", "-")
     return slug
@@ -210,6 +214,14 @@ def _assert_no_floats(obj: Any, path: str) -> None:
             _assert_no_floats(item, f"{path}[{i}]")
 
 
+def _ecma_pattern_matches(pattern: str, value: str) -> bool:
+    """Match JSON Schema ECMA-262 regex without Python '$' matching before trailing '\\n'."""
+    if pattern.startswith("^") and pattern.endswith("$"):
+        return re.fullmatch(pattern, value) is not None
+    py_pat = re.sub(r"(?<!\\)\$", r"\\Z", pattern)
+    return re.search(py_pat, value) is not None
+
+
 def _mini_validate(instance: Any, schema: dict[str, Any], root: dict[str, Any], path: str = "$") -> list[str]:
     """Minimal pure-stdlib Draft 2020-12 validator covering keywords used in docs/schemas."""
     errors: list[str] = []
@@ -244,7 +256,7 @@ def _mini_validate(instance: Any, schema: dict[str, Any], root: dict[str, Any], 
             errors.append(f"{path}: length {len(instance)} < minLength {schema['minLength']}")
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             errors.append(f"{path}: length {len(instance)} > maxLength {schema['maxLength']}")
-        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+        if "pattern" in schema and not _ecma_pattern_matches(schema["pattern"], instance):
             errors.append(f"{path}: {instance!r} does not match pattern {schema['pattern']!r}")
 
     if isinstance(instance, int) and not isinstance(instance, bool):
@@ -364,8 +376,8 @@ def test_relative_markdown_links_and_github_anchors() -> None:
     for md_path in _all_repo_markdown_paths():
         text = md_path.read_text(encoding="utf-8")
         for lineno, line in _iter_non_code_lines(text):
-            # Remove inline backtick spans so code examples are not treated as links.
-            cleaned = re.sub(r"`[^`]*`", "", line)
+            # Replace inline backtick spans with non-empty placeholder so `[`foo`](bar.md)` is still checked.
+            cleaned = re.sub(r"`[^`]*`", "code", line)
             for match in link_re.finditer(cleaned):
                 target = match.group(1)
                 if target.startswith(("http://", "https://", "mailto:", "file://")):
@@ -491,6 +503,19 @@ def test_compliance_mapping_no_passive_wire_overclaim_regressions() -> None:
     ]
     missing = [q for q in required_qualifiers if q not in text]
     assert not missing, f"Missing required v2.4 compliance qualifier(s): {missing}"
+
+
+def test_mermaid_blocks_no_raw_html_tag_swallowing() -> None:
+    """Reject raw unescaped HTML-like tags (e.g. <T>) in Mermaid labels that DOMPurify silently strips."""
+    bad: list[str] = []
+    tag_re = re.compile(r"<(?!/?br\s*/?>)[A-Za-z/][^>]*>")
+    for md_path in _all_repo_markdown_paths():
+        text = md_path.read_text(encoding="utf-8")
+        for start_line, body in _extract_fenced_blocks(text, "mermaid"):
+            hits = tag_re.findall(body)
+            if hits:
+                bad.append(f"{md_path.relative_to(REPO_ROOT)}:{start_line}: {hits}")
+    assert not bad, "Unescaped HTML-like tag(s) in Mermaid block (escape as &lt;...&gt;):\n" + "\n".join(bad)
 
 
 def test_all_fenced_json_blocks_parse_cleanly() -> None:
@@ -757,7 +782,7 @@ def test_anti_deepfake_conditional_rules_and_rejections() -> None:
     bad_consent["consent"]["method"] = "clickwrap_non_biometric"
     assert _mini_validate(bad_consent, schema, schema)
 
-    # Reject non-null vault ref when geo_opt_out is true; accept null + non-executed liveness.
+    # Reject non-null vault ref & stale biometric modality/risk_band on geo_opt_out; accept clean opt-out.
     opt_out = copy.deepcopy(base_bipa)
     opt_out["geo_opt_out"] = {
         "opted_out": True,
@@ -768,7 +793,27 @@ def test_anti_deepfake_conditional_rules_and_rejections() -> None:
     opt_out["liveness_check"]["executed"] = False
     assert _mini_validate(opt_out, schema, schema)  # vault ref still non-null
     opt_out["external_biometric_vault_ref"] = None
+    assert _mini_validate(opt_out, schema, schema)  # stale biometric modality & risk_band rejected
+    opt_out["liveness_check"]["provider_id"] = None
+    opt_out["liveness_check"]["modality"] = None
+    opt_out["liveness_check"]["risk_band"] = None
+    opt_out["consent"] = {
+        "obtained": False,
+        "method": None,
+        "recorded_at": None,
+        "notice_version": None,
+        "retention_schedule_disclosed": False,
+    }
     assert _mini_validate(opt_out, schema, schema) == []
+
+    # Reject trailing newline on keyed pseudonym (ECMA-262 '$' parity) and non-multiple-of-4 base64 sig_b64.
+    bad_nl = copy.deepcopy(base_bipa)
+    bad_nl["subject_pseudonym"] = base_bipa["subject_pseudonym"] + "\n"
+    assert _mini_validate(bad_nl, schema, schema)
+
+    bad_b64 = copy.deepcopy(base_bipa)
+    bad_b64["signature_set"][0]["sig_b64"] = "A" * 17
+    assert _mini_validate(bad_b64, schema, schema)
 
     # Reject human_rejected without appeal channel; accept with reviewer + appeal channel.
     rejected = copy.deepcopy(base_bipa)
@@ -806,6 +851,15 @@ def test_anti_deepfake_conditional_rules_and_rejections() -> None:
     bad_extra["raw_face_embedding"] = [0.1, 0.2]
     assert _mini_validate(bad_extra, schema, schema)
 
+    if importlib.util.find_spec("jsonschema") is not None:
+        import jsonschema  # type: ignore[import-not-found]
+
+        v = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
+        for good in (base_bipa, opt_out, rejected, priv):
+            assert list(v.iter_errors(good)) == []
+        for bad in (bad_inline, bad_auto, bad_bipa_days, bad_bipa_trigger, bad_consent, bad_b64, bad_extra):
+            assert list(v.iter_errors(bad))
+
 
 def test_merkle_genesis_vector_jcs_and_rfc9162_digests() -> None:
     """Recompute RFC 8785 JCS + RFC 9162 (0x00/0x01) digests on ADR 0010 genesis vector."""
@@ -835,9 +889,15 @@ def test_merkle_genesis_vector_jcs_and_rfc9162_digests() -> None:
     node_digest = "sha256:" + node_raw.hex()
     assert node_digest == EXPECTED_GENESIS_NODE
 
-    # Domain separation checks (RFC 9162).
+    # Domain separation checks (RFC 9162) & Turn 10 reference internal-node parity.
     assert leaf_raw != hashlib.sha256(jcs_bytes).digest()
     assert node_raw != hashlib.sha256(b"\x00" + leaf_raw + leaf_raw).digest()
+    t10_leaf = bytes.fromhex(TURN10_REF_LEAF_HEX)
+    assert hashlib.sha256(b"\x01" + t10_leaf + t10_leaf).hexdigest() == TURN10_REF_NODE_HEX
+
+    # All signature_set entries must be strict RFC 4648 padded base64.
+    for sig in entry["signature_set"]:
+        assert base64.b64decode(sig["sig_b64"], validate=True)
 
     # Verify append invariant rejects leaf_index >= 1 with null prev_entry_digest.
     bad_append = copy.deepcopy(entry)
@@ -846,6 +906,31 @@ def test_merkle_genesis_vector_jcs_and_rfc9162_digests() -> None:
     assert _mini_validate(bad_append, schema, schema)
     bad_append["entry_core"]["prev_entry_digest"] = leaf_digest
     assert _mini_validate(bad_append, schema, schema) == []
+
+    # Reject re_signed_with_slh_dsa=true without matching SLH-DSA worm_archive_resign signature.
+    bad_resign = copy.deepcopy(entry)
+    bad_resign["checkpoint"]["re_signed_with_slh_dsa"] = True
+    assert _mini_validate(bad_resign, schema, schema)
+    good_resign = copy.deepcopy(bad_resign)
+    good_resign["signature_set"].append(
+        {
+            "alg": "SLH-DSA-SHA2-128s",
+            "key_id": "kms://acme-prod/worm-slhdsa-2026",
+            "signed_at": "2026-12-05T19:01:00Z",
+            "scope": "worm_archive_resign",
+            "sig_b64": "Q0NDQ0NDQ0NDQ0NDQ0NDQw==",
+        }
+    )
+    assert _mini_validate(good_resign, schema, schema) == []
+
+    # Reject trailing newline on digest (ECMA-262 '$' parity) and invalid base64 length.
+    bad_nl = copy.deepcopy(entry)
+    bad_nl["leaf_digest"] = leaf_digest + "\n"
+    assert _mini_validate(bad_nl, schema, schema)
+
+    bad_b64 = copy.deepcopy(entry)
+    bad_b64["signature_set"][0]["sig_b64"] = "A" * 17
+    assert _mini_validate(bad_b64, schema, schema)
 
     # Reject float estimated_skew_us and leaf_index above 2^53 - 1.
     bad_float = copy.deepcopy(entry)
@@ -856,28 +941,55 @@ def test_merkle_genesis_vector_jcs_and_rfc9162_digests() -> None:
     bad_max_int["entry_core"]["leaf_index"] = 9007199254740992
     assert _mini_validate(bad_max_int, schema, schema)
 
+    if importlib.util.find_spec("jsonschema") is not None:
+        import jsonschema  # type: ignore[import-not-found]
+
+        v = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
+        for good in (entry, bad_append, good_resign):
+            assert list(v.iter_errors(good)) == []
+        for bad in (bad_resign, bad_b64, bad_float, bad_max_int):
+            assert list(v.iter_errors(bad))
+
 
 def test_ear_draft04_composite_jwt_contract_in_adr_0010() -> None:
-    """Verify ADR 0010 composite CPU+GPU EAR draft-04 payload and fail-closed fields."""
+    """Verify ADR 0010 composite CPU+GPU EAR JWT matches rust-ear v0.6.0 wire format and fail-closed rules."""
     adr10_blocks = _extract_fenced_blocks(ADR_0010_PATH.read_text(encoding="utf-8"), "json")
     ear_blocks = [json.loads(body) for _, body in adr10_blocks if '"eat_profile"' in body]
     assert len(ear_blocks) == 1, "Expected exactly 1 EAR draft-04 JWT JSON block in ADR 0010"
 
     jwt_body = ear_blocks[0]
     assert jwt_body["eat_profile"] == "tag:github.com,2024:confidential-containers/Trustee"
+    assert jwt_body["iss"] == "CoCo-Attestation-Service"
+    assert jwt_body["ear_status"] == "affirming"
+    assert "ear_raw_evidence" not in jwt_body, "rust-ear v0.6.0 rejects ear_raw_evidence: null; omit when absent"
     assert 0 < jwt_body["exp"] - jwt_body["iat"] <= 300
     assert "ear_verifier_id" in jwt_body
 
+    expected_ar4si_keys = {
+        "instance-identity",
+        "configuration",
+        "executables",
+        "file-system",
+        "hardware",
+        "runtime-opaque",
+        "storage-opaque",
+        "sourced-data",
+    }
     submods = jwt_body["submods"]
     assert set(submods.keys()) == {"cpu0", "gpu0"}
     for name in ("cpu0", "gpu0"):
         mod = submods[name]
         assert mod["ear_status"] == "affirming"
-        assert isinstance(mod["ear_trustworthiness_vector"], dict)
+        tv = mod["ear_trustworthiness_vector"]
+        assert isinstance(tv, dict) and set(tv.keys()) == expected_ar4si_keys
         assert isinstance(mod["ear_appraisal_policy_ids"], list) and mod["ear_appraisal_policy_ids"]
-        assert isinstance(mod["ear_attester_claims"], dict)
-        assert isinstance(mod["ear_verifier_claims"], dict)
+        assert isinstance(mod["ear_attester_claims"], dict) and mod["ear_attester_claims"]
+        assert isinstance(mod["ear_verifier_claims"], dict) and mod["ear_verifier_claims"]
 
-    cpu_nonce = submods["cpu0"]["ear_attester_claims"]["runtime_data"]["challenge_nonce"]
+    cpu_claims = submods["cpu0"]["ear_attester_claims"]
+    runtime_data = cpu_claims["runtime_data"]
+    expected_report = "sha256:" + hashlib.sha256(_jcs_canonical_bytes(runtime_data)).hexdigest()
+    assert cpu_claims["report_data"] == expected_report
+    cpu_nonce = runtime_data["challenge_nonce"]
     gpu_nonce = submods["gpu0"]["ear_attester_claims"]["spdm_nonce"]
     assert cpu_nonce and cpu_nonce == gpu_nonce

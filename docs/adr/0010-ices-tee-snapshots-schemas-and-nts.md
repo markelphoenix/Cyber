@@ -57,7 +57,7 @@ flowchart TB
 
 **Verified `sublime-security` ecosystem audit:**
 
-- `sublime-security/sublime-platform` is **retired/archived** (distributed closed container images alongside `minio`); **zero open-source MQL runtime exists across all `25` `sublime-security` repositories**.
+- `sublime-security/sublime-platform` is **retired** (`README.md` marks its Docker deployment unmaintained; GitHub `archived: false`, `pushed_at: 2026-11-18`; distributed closed container images alongside `minio`); **zero open-source MQL runtime exists across all `25` `sublime-security` repositories**.
 - Direct zipball audit of **`sublime-security/sublime-rules`** (`MIT`, **`1,439` `detection-rules/*.yml`** files) shows the majority rely on proprietary platform builtins unavailable to a pure stateless rule evaluator:
 
 | Builtin / dependency family | Matching rules | Share of `1,439` |
@@ -96,41 +96,42 @@ Intel `TDX`, AMD `SEV-SNP`, and NVIDIA `H100`/`B200` Confidential Computing prot
   - **`Trustee v0.23.0`** (`confidential-containers/trustee`, `Apache-2.0`) + **`guest-components v0.23.1`** (`confidential-containers/guest-components`, `Apache-2.0`).
   - **`NVIDIA/attestation-sdk 2026.11.23`** (`Apache-2.0`) — **replaces the deprecated Python SDK and Local GPU Verifier** noted in `NVIDIA/nvtrust` `README.md:25–27`. Retain `NVIDIA/nvtrust` (`Apache-2.0`) strictly for host utilities and the `PPCIE Verifier`.
   - **`veraison/rust-ear v0.6.0`** (`Apache-2.0`) for parsing EAR tokens + optional **`veraison/services`** (`Apache-2.0`).
-  - Hardware collateral & evidence libraries: **`Intel DCAP 1.28`** (`intel/SGXDataCenterAttestationPrimitives`, `BSD-3-Clause`), **`intel/trustauthority-client-for-go v1.13.0`** (`BSD-3-Clause`), **`virtee/sev`** & **`virtee/snpguest`** (`Apache-2.0`), **`google/go-sev-guest`** & **`google/go-tdx-guest`** (`Apache-2.0`), and optional TPM remote attestation via **`Keylime v7.14.3`** (`Apache-2.0`).
+  - Hardware collateral & evidence libraries: **`Intel DCAP 1.28`** (`intel/confidential-computing.tee.dcap`, formerly `intel/SGXDataCenterAttestationPrimitives`, `BSD-3-Clause`), **`intel/trustauthority-client-for-go v1.13.0`** (`BSD-3-Clause`), **`virtee/sev`** & **`virtee/snpguest`** (`Apache-2.0`), **`google/go-sev-guest`** & **`google/go-tdx-guest`** (`Apache-2.0`), and optional TPM remote attestation via **`Keylime v7.14.3`** (`Apache-2.0`).
 - **Excluded:** **`edgelesssys/constellation`** (`BSL-1.1 -> AGPL-3.0-only`, **`archived: true`**).
 - **`SPIRE v1.16.0` gap:** Upstream `SPIRE v1.16.0` lacks built-in `TDX`, `SEV-SNP`, or NVIDIA GPU `NodeAttestor` plugins. Bridge via either a thin custom `NodeAttestor` plugin (validating the EAR JWT below) or having **`Trustee` KBS gate issuance of the `SPIRE` `join_token`**.
 
-**Verified underscore-delimited EAR draft-04 composite CPU+GPU JWT payload contract:**
+**Verified EAR draft-04 composite CPU+GPU JWT payload contract** *(top-level & appraisal keys are underscore-delimited; nested AR4SI `ear_trustworthiness_vector` tags are hyphenated per `veraison/rust-ear v0.6.0` `src/trust/vector.rs:69–76`; absent `ear_raw_evidence` is omitted because `src/ear/mod.rs:340` rejects JSON `null`)*:
 
 ```json
 {
   "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
+  "iss": "CoCo-Attestation-Service",
   "iat": 1796497200,
   "exp": 1796497500,
   "ear_verifier_id": {
     "developer": "https://confidentialcontainers.org",
-    "build": "trustee-v0.23.0"
+    "build": "attestation-service 0.23.0"
   },
-  "ear_raw_evidence": null,
+  "ear_status": "affirming",
   "submods": {
     "cpu0": {
       "ear_status": "affirming",
       "ear_trustworthiness_vector": {
-        "instance_identity": 2,
+        "instance-identity": 2,
         "configuration": 2,
         "executables": 3,
-        "file_system": 2,
+        "file-system": 2,
         "hardware": 2,
-        "runtime_opaque": 2,
-        "storage_opaque": 2,
-        "sourced_data": 0
+        "runtime-opaque": 2,
+        "storage-opaque": 2,
+        "sourced-data": 0
       },
       "ear_appraisal_policy_ids": [
         "policy:aegismesh:tdx-sev-snp:v1"
       ],
       "ear_attester_claims": {
         "tee_type": "tdx",
-        "report_data": "sha256:8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "report_data": "sha256:b8664843aeb84be08610495f5e78e93fe4b6238094a2058b0f807e34f7cd94c5",
         "runtime_data": {
           "challenge_nonce": "9c2e8b1a7f4d6035a2b81c4e9d0f3a72"
         }
@@ -143,14 +144,14 @@ Intel `TDX`, AMD `SEV-SNP`, and NVIDIA `H100`/`B200` Confidential Computing prot
     "gpu0": {
       "ear_status": "affirming",
       "ear_trustworthiness_vector": {
-        "instance_identity": 2,
+        "instance-identity": 2,
         "configuration": 2,
         "executables": 2,
-        "file_system": 0,
+        "file-system": 0,
         "hardware": 2,
-        "runtime_opaque": 2,
-        "storage_opaque": 0,
-        "sourced_data": 0
+        "runtime-opaque": 2,
+        "storage-opaque": 0,
+        "sourced-data": 0
       },
       "ear_appraisal_policy_ids": [
         "policy:aegismesh:nvidia-cc-h100-b200:v1"
@@ -229,6 +230,7 @@ Two machine-validated **JSON Schema Draft 2020-12** contracts are now checked in
 - `len(JCS(entry_core))` = **`1,558`** bytes
 - `leaf_digest` (`0x00 || jcs`) = **`sha256:75edbf2843cb2155e4df4e39a7eb5533f57ba2d785bae2a8a05ea0b93f5e37d1`**
 - Paired duplicate-leaf internal node (`0x01 || leaf_raw || leaf_raw`) = **`sha256:ea4495e642a44a5512342f9f2470ba7355311e923d55a644fc5c10c5a3060981`**
+- *Provenance note:* Turn 10's external scratch reference cited a `1,829`-byte preimage (not supplied to the repository) with `leaf_digest = sha256:7e87cd62f4a6dbc2a399fe1591182e6c103c781dd7f90fce3cd6a66bea7b9434`; its `RFC 9162` `0x01` raw-byte duplicate-leaf internal node (`sha256:b59479b99b9432a85685634990d905a7e741f5ddcd202a190a68c047f8294145`) is independently asserted alongside the self-contained `1,558`-byte preimage below. The `ML-DSA-65` `sig_b64` below (`48` decoded bytes) is an abbreviated valid-base64 placeholder for readability; production `FIPS 204` `ML-DSA-65` signatures are `3,309` bytes (`4,412` base64 chars).
 
 ```json
 {

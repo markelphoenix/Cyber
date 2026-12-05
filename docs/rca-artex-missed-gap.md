@@ -3,7 +3,7 @@
 - **Version:** 2.4 (December 2026; adds Turn 9 `310`-query PQC RCA `RC-PQC-1..7`, tiered Gates 6–8, 3-line Solo fast-follow gate, and disposition ledger for the 5 non-PQC shallow boxes resolved in `ADR 0010`)
 - **Mode:** Explanation and Reference (Post-mortem and Architecture Governance)
 - **Baseline tags reviewed:** `v2.0.0-track-a-baseline`, `v2.1.0-track-a-artex-validation`, `v2.1.1-track-a-artex-validation`, `v2.2.0-track-a-hardened-architecture`, `v2.2.1-track-a-hardened-architecture`, `v2.3.0-track-a-ux-packaging`
-- **Target release tag:** `v2.4.0-track-a-rust-pqc`
+- **Target release tag:** `v2.4.0-track-a-rust-pqc` *(hardening follow-up: `v2.4.1-track-a-rust-pqc`)*
 - **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0007](adr/0007-operator-experience-and-packaging.md), [ADR 0008](adr/0008-post-quantum-cryptography-and-crypto-agility.md), [ADR 0009](adr/0009-rust-implementation-and-fips-140-3.md), [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [compliance-mapping.md](compliance-mapping.md), [panel-playbook.md](panel-playbook.md)
 
 ## Executive summary
