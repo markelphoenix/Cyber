@@ -38,7 +38,7 @@ Reference CEL policy contract (planned for Track B POC `poc/policies/mcp_policy.
 request.auth.claims.aud.contains("https://mcp.corp.internal/billing") &&
 request.headers["mcp-method"] == "tools/call" &&
 !(request.headers["mcp-name"] in ["export_payroll_csv", "dump_aws_iam_keys"]) &&
-tool.schema_sha256 == policy.pinned_hashes[request.headers["mcp-name"]]
+tool.schema_digest == policy.pinned_digests[request.headers["mcp-name"]] // v2.4 <alg>:<hex>; legacy alias: schema_sha256
 ```
 
 ### 3. Cross-OS local `stdio` MCP broker (`aegis-mcpd`)
@@ -81,16 +81,21 @@ flowchart LR
 
 ### 5. AI agent flight recorder and tiered kill switch (`L0` to `L4`)
 
-Every tool call processed by `Agentgateway` or `aegis-mcpd` writes an entry to an append-only hash-chained Merkle log archived on WORM storage (S3 Object Lock). Each record captures:
+Every tool call processed by `Agentgateway` or `aegis-mcpd` writes an entry to an append-only hash-chained Merkle log (`RFC 8785` JCS + `RFC 9162` `0x00`/`0x01` domain separation) archived on WORM storage (S3 Object Lock), conforming to the formal Draft 2020-12 contract [merkle-flight-recorder-entry.schema.json](../schemas/merkle-flight-recorder-entry.schema.json).
+
+> **Crypto-agility upgrade (`v2.4`, [ADR 0008](0008-post-quantum-cryptography-and-crypto-agility.md) & [ADR 0010](0010-ices-tee-snapshots-schemas-and-nts.md)):** New writers emit self-describing `<alg>:<hex>` digest fields (`sha256:`, `sha384:` for `CNSA 2.0`, `sha512:`, `sha3-256:`, `blake3:`) paired with a detached `signature_set` (`Ed25519 + ML-DSA-65` dual signatures on checkpoint batches; periodic `SLH-DSA-*-s` WORM re-seals). Legacy `*_sha256` field names below remain supported strictly as `N-1` dual-read aliases on historical partitions (see the full migration table in [ADR 0010](0010-ices-tee-snapshots-schemas-and-nts.md)). Also see [ADR 0009](0009-rust-implementation-and-fips-140-3.md) for compile-time `struct Tainted<T>(T)` enforcement in Rust.
+
+Each `entry_core` record captures:
 
 - `agent_spiffe_id`
 - `sub` (originating human or service principal)
-- `delegation_chain` (WIMSE `par_hash` chain digest)
+- `delegation_chain_digest` *(legacy alias: `delegation_chain` — WIMSE `par_hash` chain digest)*
 - `model_id`
-- `prompt_template_hash`
-- `untrusted_input_sha256`
-- `tool_name` and `tool_schema_sha256`
+- `prompt_template_digest` *(legacy alias: `prompt_template_hash`)*
+- `untrusted_input_digest` *(legacy alias: `untrusted_input_sha256`)*
+- `tool_name` and `tool_schema_digest` *(legacy alias: `tool_schema_sha256`)*
 - `decision` (`allow`, `deny`, `step_up`, `veto`) and `side_effects`
+- `clock_sync` (integer `estimated_skew_us`, zero floating-point fields) and top-level detached `signature_set`
 
 Operators and automated guards act through a five-level kill switch:
 

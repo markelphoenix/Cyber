@@ -5,7 +5,7 @@
 - **Audience:** Product management, UX engineering, platform engineering, SMB/mid-market IT generalists, MSP and MDR partners
 - **Mode:** Architecture Decision Record (Explanation and Reference)
 
-> **Design rule:** Simplifying adoption must **never** weaken the underlying six-plane security engine. Every simplification in this ADR works through **packaging, defaults, and progressive disclosure** — keeping the same [ADR 0002](0002-progressive-autonomy.md) state machine, [ADR 0003](0003-mcp-and-camel-security.md) `CaMeL` anti-suppression invariant, [ADR 0004](0004-continuous-autonomous-validation.md) microVM isolation, [ADR 0005](0005-control-plane-resilience-and-self-security.md) self-security, and [ADR 0006](0006-cicd-supply-chain-and-ai-spm.md) supply-chain and MSP isolation rules underneath.
+> **Design rule:** Simplifying adoption must **never** weaken the underlying six-plane security engine. Every simplification in this ADR works through **packaging, defaults, and progressive disclosure** — keeping the same [ADR 0002](0002-progressive-autonomy.md) state machine, [ADR 0003](0003-mcp-and-camel-security.md) `CaMeL` anti-suppression invariant, [ADR 0004](0004-continuous-autonomous-validation.md) microVM isolation, [ADR 0005](0005-control-plane-resilience-and-self-security.md) self-security, [ADR 0006](0006-cicd-supply-chain-and-ai-spm.md) supply-chain and MSP isolation rules, [ADR 0008](0008-post-quantum-cryptography-and-crypto-agility.md) PQC crypto-agility, [ADR 0009](0009-rust-implementation-and-fips-140-3.md) Rust/FIPS core, and [ADR 0010](0010-ices-tee-snapshots-schemas-and-nts.md) hardened subsystems underneath.
 
 ## Context
 
@@ -91,11 +91,13 @@ During Day-0 signup (minutes 0 to 2), non-expert tenants answer three plain-lang
 
 | Preset pack | Key automatic defaults | Compliance alignment |
 | :--- | :--- | :--- |
-| **Remote Agency / Baseline** | OAuth M365/Google read-only audit, device-code block, browser DOM guard, native AV coexistence, `Safe Autopilot` promoted after 7-day baseline, `$25/mo` default LLM cap. | Basic cyber hygiene / cyber insurance readiness |
-| **SaaS Startup** | Baseline + `GitHub`/`GitLab` SHA-pin checks, `aegis-mcpd` developer toast mode, automated 1-click evidence exports, weekly staging exposure probe. | `SOC 2`, `ISO/IEC 27001:2022` |
-| **Healthcare / Clinic** | Baseline + strict pre-egress `Vector` VRL PHI tokenization, mandatory regional ZDR cloud or local `vLLM`, banking/health browser domain masking, 6-year WORM retention guidance. | `HIPAA` Privacy Final Rule (`Jul 19, 2027`) |
-| **Manufacturing / OT** | Baseline + Purdue `L0–L2` passive-only lock (`ICSNPP`), cold-chain controller inventory, mandatory hardware fail-open bypass for any inline IT/DMZ sensor. | `IEC 62443`, `NIS2` |
-| **Public Issuer / EU Regulated** | Full audit streams, `Temporal` reporting-clock timers (`24h`/`72h` ENISA SRP, `4` business days SEC), `cert-manager` ACME CLM tracking (`SC-081v3`), dual-party quorum enabled. | `EU CRA`, `DORA`, `NIS2`, `SEC 8-K Item 1.05` |
+| **Remote Agency / Baseline** | OAuth M365/Google read-only audit, device-code block, browser DOM guard, native AV coexistence, `Safe Autopilot` promoted after 7-day baseline, `$25/mo` default LLM cap. Auto-seeds Mosca deadline `D = 2035` (`X = 3 yr`). | Basic cyber hygiene / cyber insurance readiness |
+| **SaaS Startup** | Baseline + `GitHub`/`GitLab` SHA-pin checks, `aegis-mcpd` developer toast mode, automated 1-click evidence exports, weekly staging exposure probe. Auto-seeds Mosca `D = 2035` (`X = 5 yr`). | `SOC 2`, `ISO/IEC 27001:2022` |
+| **Healthcare / Clinic** | Baseline + strict pre-egress `Vector` VRL PHI tokenization, mandatory regional ZDR cloud or local `vLLM`, banking/health browser domain masking, 6-year WORM retention guidance. Auto-seeds Mosca `D = 2035` (`X = 7 yr` PHI). | `HIPAA` Privacy Final Rule (`Jul 19, 2027`) |
+| **Manufacturing / OT** | Baseline + Purdue `L0–L2` passive-only lock (`ICSNPP`), cold-chain controller inventory, mandatory hardware fail-open bypass for any inline IT/DMZ sensor. Auto-seeds Mosca `D = 2030/2035` (`X = 10 yr`, `L3` DMZ proxy only). | `IEC 62443`, `NIS2` |
+| **Public Issuer / EU Regulated** | Full audit streams, `Temporal` reporting-clock timers (`24h`/`72h` ENISA SRP, `4` business days SEC), `cert-manager` ACME CLM tracking (`SC-081v3`), dual-party quorum enabled. Auto-seeds Mosca `D = 2030` (`EO 14412` / `EU CIR` high-risk, `X = 7 yr`). | `EU CRA`, `DORA`, `NIS2`, `SEC 8-K Item 1.05`, `EU CIR` |
+
+*Notice: **Zero new wizard questions** are added for PQC or `ADR 0010` subsystems — Mosca shelf life `X`, nearest deadline `D`, BIPA/GDPR schema flags, `Kopia --extend-object-locks true`, and NTS skew monitoring auto-seed directly from the existing three questions.*
 
 ### 4. No-MDM employee onboarding & native AV coexistence
 
@@ -166,6 +168,19 @@ Mirrors [ADR 0004](0004-continuous-autonomous-validation.md)'s engine-agnostic a
   1. `Sonnet / Sol` escalations -> `Haiku / Luna` (`ttl: "1h"` prompt caching),
   2. `Haiku / Luna` -> **Tier-A deterministic rules only** (queueing un-triaged `CRITICAL` alerts to the Action Card / MDR feed — **never dropping or auto-closing alerts**).
 - **Signed 5-minute clean uninstall & open export:** Provide a passkey-authorized, signed uninstaller per OS that cleanly unregisters `WESP`/`ESF`/`Tetragon` hooks, `aegis-mcpd` `mcp.json` shims (restoring verified pre-wrap backups), browser extension policies, and local WAL caches without requiring OS reinstalls. Export all historical telemetry in standard `OCSF v1.9.0` `Parquet` archives with zero proprietary export fees.
+
+### 10. PQC readiness card & `ADR 0010` subsystem UX tie-ins (`v2.4`)
+
+To make [ADR 0008](0008-post-quantum-cryptography-and-crypto-agility.md) PQC crypto-agility actionable without overwhelming lean IT teams with raw OIDs or ephemeral-cert false alarms:
+
+- **Single `% Quantum-Safe (Priority Data)` card (`Autopilot View`):** Surfaces one percentage measuring long-lived confidentiality & verifiable-signature assets (`X + Y - Z`) already upgraded to hybrid `X25519MLKEM768` / symmetric KMS wrapping / dual-signed checkpoints, **explicitly hiding** routine `47d`/`200d` ephemeral auth certs (`Ephemeral` bucket).
+- **Mandatory `You Control` vs. `Vendor Managed` split (`Guided Operator View`):** Separates tenant-controlled fixes (TLS gateways, internal KMS keys, `OpenSSH`, `Kopia` lock settings) from third-party SaaS/CDN dependencies (offering a 1-click vendor readiness inquiry template instead of stalling internal sprint queues). `SecOps Power View` exports raw `CycloneDX 1.7` (`ECMA-424`) JSON and SQL views across all 5 CBOM feeds.
+- **Concise `ADR 0010` Boxes 1–5 progressive tie-ins** (full matrix in [ADR 0010](0010-ices-tee-snapshots-schemas-and-nts.md)):
+  - **Box 1 (`API ICES` email):** Plain quarantine Action Cards + 1-click Undo (`Autopilot`); built-in vs. BYO API tiles + DMARC grade (`Guided`); raw `mail-auth` DKIMv2 `ML-DSA-44` & `YARA-X`/`Rspamd` symbols (`Power`).
+  - **Box 2 (`TEE` attestation):** Hidden on Profiles 0/A; single *"Private AI Enclave Verified"* badge on Profile C (`Autopilot`); EAR draft-04 JWT & offline collateral countdown (`Guided`/`Power`).
+  - **Box 3 (`Snapshots` & WORM):** Single *"Off-Site Ransomware Backup Protected"* checkmark that turns amber if `Kopia --extend-object-locks` is OFF (`Autopilot`); guided restore-drill & IAM validator (`Guided`); `VolSnap`/`ioctl` tamper streams (`Power`).
+  - **Box 4 (`Formal schemas`):** Hidden JSON mechanics; automatic BIPA `<= 1,095d` retention timer, opt-out switch, and `human_rejected` appeal queue (`Guided`); Draft 2020-12 & `RFC 8785`/`RFC 9162` proof CLI (`Power`).
+  - **Box 5 (`NTS` clock sync):** Silent unless skew exceeds `100 ms` (*"3 laptops have drifted clocks"* Action Card in `Autopilot`); fleet skew histogram + Windows PDC NTS health (`Guided`); per-host `estimated_skew_us` & protocol tags (`Power`).
 
 ## Consequences
 

@@ -1,0 +1,763 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aegismesh.dev/schemas/v2.4/anti-deepfake-verification-record.schema.json",
+  "title": "AegisMesh v2 Anti-Deepfake and Synthetic-Identity Verification Record",
+  "description": "Privacy-preserving audit record for candidate hiring liveness, remote hardware-integrity checks, and privileged WebAuthn Level 3 transaction-bound verifications. Forbids inline biometric data and automated sole-basis rejection. Referenced by ADR 0010 and docs/compliance-mapping.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_id",
+    "tenant_id",
+    "recorded_at",
+    "subject_pseudonym",
+    "pseudonym_key_id",
+    "verification_context",
+    "applicable_regimes",
+    "biometric_data_inline",
+    "external_biometric_vault_ref",
+    "c2pa_provenance_status",
+    "consent",
+    "geo_opt_out",
+    "liveness_check",
+    "hardware_integrity_signals",
+    "webauthn_l3",
+    "retention",
+    "legal_guardrails",
+    "outcome",
+    "signature_set"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "2.4.0"
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^advr-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-zA-Z_-]{4,64}$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "subject_pseudonym": {
+      "$ref": "#/$defs/keyed_pseudonym",
+      "description": "Keyed or salted cryptographic pseudonym replacing raw candidate or employee identifiers."
+    },
+    "pseudonym_key_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Identifier of the tenant-managed HMAC/BLAKE3 rotation key stored in KMS or OpenBao."
+    },
+    "verification_context": {
+      "type": "string",
+      "enum": [
+        "candidate_hiring",
+        "employee_onboarding",
+        "helpdesk_mfa_reset",
+        "wire_approval",
+        "privilege_escalation",
+        "kill_switch_override",
+        "oauth_admin_consent",
+        "break_glass_quorum",
+        "validation_roe_approval"
+      ]
+    },
+    "applicable_regimes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "EU_GDPR",
+          "EU_AI_ACT",
+          "UK_GDPR",
+          "US_CA_CCPA_ADMT",
+          "US_IL_BIPA",
+          "US_TX_CUBI",
+          "US_WA_BIOMETRIC"
+        ]
+      }
+    },
+    "biometric_data_inline": {
+      "const": false,
+      "description": "Hard invariant: raw biometric images, audio, video, or vector templates must never be embedded in audit logs."
+    },
+    "external_biometric_vault_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^vault://[a-z0-9._-]+/[a-zA-Z0-9._/-]{8,256}$",
+      "description": "Opaque pointer to a tenant-isolated external biometric vault entry; must be null on geographic opt-out or non-biometric flows."
+    },
+    "c2pa_provenance_status": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "invalid",
+        "absent",
+        "untrusted_issuer",
+        "not_applicable_webrtc"
+      ],
+      "description": "C2PA 2.3 authenticates CMAF media segments, not native WebRTC RTP/SRTP streams (record not_applicable_webrtc for live webcam interviews)."
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "obtained",
+        "method",
+        "recorded_at",
+        "notice_version",
+        "retention_schedule_disclosed"
+      ],
+      "properties": {
+        "obtained": {
+          "type": "boolean"
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "electronic_signature",
+            "wet_signature",
+            "clickwrap_non_biometric",
+            null
+          ],
+          "description": "Illinois BIPA (as amended by SB 2979) requires electronic_signature or wet_signature written release prior to biometric collection."
+        },
+        "recorded_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "notice_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "retention_schedule_disclosed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "geo_opt_out": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "opted_out",
+        "jurisdiction_code",
+        "reason_code",
+        "alternative_workflow_used"
+      ],
+      "properties": {
+        "opted_out": {
+          "type": "boolean"
+        },
+        "jurisdiction_code": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}(-[A-Z0-9]{1,3})?$"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "jurisdiction_policy_disabled",
+            "subject_declined_biometric",
+            "works_council_restriction",
+            "accessibility_accommodation",
+            null
+          ]
+        },
+        "alternative_workflow_used": {
+          "type": "boolean"
+        }
+      }
+    },
+    "liveness_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executed",
+        "provider_id",
+        "modality",
+        "risk_band"
+      ],
+      "properties": {
+        "executed": {
+          "type": "boolean"
+        },
+        "provider_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "modality": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "nfc_document_and_passive_liveness",
+            "active_challenge_liveness",
+            "voice_anti_spoof",
+            "non_biometric_document_review",
+            null
+          ]
+        },
+        "risk_band": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "inconclusive",
+            null
+          ]
+        }
+      }
+    },
+    "hardware_integrity_signals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "virtual_camera_detected",
+        "ip_kvm_hid_edid_anomaly",
+        "unauthorized_rmm_detected",
+        "proxy_rtt_mismatch_ms",
+        "shipping_address_cluster_flag"
+      ],
+      "properties": {
+        "virtual_camera_detected": {
+          "type": "boolean"
+        },
+        "ip_kvm_hid_edid_anomaly": {
+          "type": "boolean"
+        },
+        "unauthorized_rmm_detected": {
+          "type": "boolean"
+        },
+        "proxy_rtt_mismatch_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 600000
+        },
+        "shipping_address_cluster_flag": {
+          "type": "boolean"
+        }
+      }
+    },
+    "webauthn_l3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "present",
+        "backup_eligible",
+        "backup_state",
+        "user_verified",
+        "origin",
+        "target",
+        "action_hash",
+        "authenticator_aaguid"
+      ],
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "backup_eligible": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "WebAuthn L3 authenticatorData BE flag (must be false / BE=0 for privileged actions)."
+        },
+        "backup_state": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "WebAuthn L3 authenticatorData BS flag (must be false / BS=0 for privileged actions)."
+        },
+        "user_verified": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "WebAuthn L3 authenticatorData UV flag (must be true for privileged actions)."
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri",
+          "pattern": "^https://[^\\s]+$"
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "action_hash": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authenticator_aaguid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      }
+    },
+    "retention": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_days",
+        "destruction_trigger",
+        "scheduled_purge_at"
+      ],
+      "properties": {
+        "max_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650
+        },
+        "destruction_trigger": {
+          "type": "string",
+          "enum": [
+            "earlier_of_purpose_satisfied_or_3yr",
+            "earlier_of_purpose_satisfied_or_1yr",
+            "purpose_satisfied",
+            "fixed_audit_window"
+          ]
+        },
+        "scheduled_purge_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        }
+      }
+    },
+    "legal_guardrails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "automated_sole_basis_rejection",
+        "continuous_webcam_recording",
+        "keystroke_logging"
+      ],
+      "properties": {
+        "automated_sole_basis_rejection": {
+          "const": false,
+          "description": "Hard invariant: GDPR Art. 22, EU AI Act Annex III, and CCPA ADMT prohibit automated sole-basis rejection."
+        },
+        "continuous_webcam_recording": {
+          "const": false
+        },
+        "keystroke_logging": {
+          "const": false
+        }
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "decision",
+        "human_reviewer_pseudonym",
+        "reviewed_at",
+        "rationale_code",
+        "appeal_channel"
+      ],
+      "properties": {
+        "decision": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "pending_human_review",
+            "human_approved",
+            "human_rejected",
+            "alternative_verified"
+          ]
+        },
+        "human_reviewer_pseudonym": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/keyed_pseudonym"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reviewed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "rationale_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "appeal_channel": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "contact_uri",
+            "window_days"
+          ],
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "contact_uri": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uri",
+              "pattern": "^(https://|mailto:)[^\\s]+$"
+            },
+            "window_days": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 365
+            }
+          }
+        }
+      }
+    },
+    "signature_set": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/detached_signature"
+      },
+      "description": "Detached classical and/or post-quantum signatures covering RFC 8785 JCS canonicalization of the record excluding signature_set."
+    }
+  },
+  "allOf": [
+    {
+      "description": "Rule 1: Non-opted-out candidate hiring requires explicit written informed consent (electronic_signature or wet_signature per BIPA SB 2979).",
+      "if": {
+        "properties": {
+          "verification_context": {
+            "const": "candidate_hiring"
+          },
+          "geo_opt_out": {
+            "properties": {
+              "opted_out": {
+                "const": false
+              }
+            },
+            "required": [
+              "opted_out"
+            ]
+          }
+        },
+        "required": [
+          "verification_context",
+          "geo_opt_out"
+        ]
+      },
+      "then": {
+        "properties": {
+          "consent": {
+            "properties": {
+              "obtained": {
+                "const": true
+              },
+              "method": {
+                "enum": [
+                  "electronic_signature",
+                  "wet_signature"
+                ]
+              },
+              "recorded_at": {
+                "type": "string"
+              },
+              "notice_version": {
+                "type": "string"
+              },
+              "retention_schedule_disclosed": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Rule 2: Geographic or subject opt-out forbids external biometric vault references and biometric liveness execution.",
+      "if": {
+        "properties": {
+          "geo_opt_out": {
+            "properties": {
+              "opted_out": {
+                "const": true
+              }
+            },
+            "required": [
+              "opted_out"
+            ]
+          }
+        },
+        "required": [
+          "geo_opt_out"
+        ]
+      },
+      "then": {
+        "properties": {
+          "external_biometric_vault_ref": {
+            "type": "null"
+          },
+          "liveness_check": {
+            "properties": {
+              "executed": {
+                "const": false
+              }
+            }
+          },
+          "geo_opt_out": {
+            "properties": {
+              "reason_code": {
+                "type": "string"
+              },
+              "alternative_workflow_used": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Rule 3: Illinois BIPA enforces <= 1,095 day (3-year) retention cap and earlier_of_purpose_satisfied_or_3yr destruction trigger.",
+      "if": {
+        "properties": {
+          "applicable_regimes": {
+            "contains": {
+              "const": "US_IL_BIPA"
+            }
+          }
+        },
+        "required": [
+          "applicable_regimes"
+        ]
+      },
+      "then": {
+        "properties": {
+          "retention": {
+            "properties": {
+              "max_days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1095
+              },
+              "destruction_trigger": {
+                "const": "earlier_of_purpose_satisfied_or_3yr"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Rule 4: Any human_rejected outcome must record a human reviewer pseudonym, timestamp, and active appeal channel.",
+      "if": {
+        "properties": {
+          "outcome": {
+            "properties": {
+              "decision": {
+                "const": "human_rejected"
+              }
+            },
+            "required": [
+              "decision"
+            ]
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "properties": {
+              "human_reviewer_pseudonym": {
+                "$ref": "#/$defs/keyed_pseudonym"
+              },
+              "reviewed_at": {
+                "type": "string"
+              },
+              "appeal_channel": {
+                "properties": {
+                  "available": {
+                    "const": true
+                  },
+                  "contact_uri": {
+                    "type": "string"
+                  },
+                  "window_days": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Rule 5: Privileged operational actions require hardware-bound WebAuthn Level 3 (BE=0, BS=0, UV=true) transaction binding.",
+      "if": {
+        "properties": {
+          "verification_context": {
+            "enum": [
+              "helpdesk_mfa_reset",
+              "wire_approval",
+              "privilege_escalation",
+              "kill_switch_override",
+              "oauth_admin_consent",
+              "break_glass_quorum",
+              "validation_roe_approval"
+            ]
+          }
+        },
+        "required": [
+          "verification_context"
+        ]
+      },
+      "then": {
+        "properties": {
+          "webauthn_l3": {
+            "properties": {
+              "present": {
+                "const": true
+              },
+              "backup_eligible": {
+                "const": false
+              },
+              "backup_state": {
+                "const": false
+              },
+              "user_verified": {
+                "const": true
+              },
+              "origin": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "action_hash": {
+                "$ref": "#/$defs/digest"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "keyed_pseudonym": {
+      "type": "string",
+      "pattern": "^(hmac-sha256:[0-9a-f]{64}|hmac-sha384:[0-9a-f]{96}|hmac-sha512:[0-9a-f]{128}|blake3-keyed:[0-9a-f]{64})$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^(sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128}|sha3-256:[0-9a-f]{64}|blake3:[0-9a-f]{64})$"
+    },
+    "detached_signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "key_id",
+        "signed_at",
+        "sig_b64"
+      ],
+      "properties": {
+        "alg": {
+          "type": "string",
+          "enum": [
+            "Ed25519",
+            "ES256",
+            "ES384",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "SLH-DSA-SHA2-128s",
+            "SLH-DSA-SHAKE-128s"
+          ]
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "signed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "sig_b64": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 65536,
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+        }
+      }
+    }
+  }
+}

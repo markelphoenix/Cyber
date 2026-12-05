@@ -1,10 +1,10 @@
 # Root-cause analysis: missed autonomous validation (`ARTEX`) and systematic gap sweep
 
-- **Version:** 2.2 (December 2026; closes gaps identified against `v2.0.0-track-a-baseline` and `v2.1.1-track-a-artex-validation`)
+- **Version:** 2.4 (December 2026; adds Turn 9 `310`-query PQC RCA `RC-PQC-1..7`, tiered Gates 6–8, 3-line Solo fast-follow gate, and disposition ledger for the 5 non-PQC shallow boxes resolved in `ADR 0010`)
 - **Mode:** Explanation and Reference (Post-mortem and Architecture Governance)
-- **Baseline tags reviewed:** `v2.0.0-track-a-baseline`, `v2.1.0-track-a-artex-validation`, `v2.1.1-track-a-artex-validation`
-- **Target release tag:** `v2.2.0-track-a-hardened-architecture` *(hardening follow-up: `v2.2.1-track-a-hardened-architecture`)*
-- **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [compliance-mapping.md](compliance-mapping.md), [panel-playbook.md](panel-playbook.md)
+- **Baseline tags reviewed:** `v2.0.0-track-a-baseline`, `v2.1.0-track-a-artex-validation`, `v2.1.1-track-a-artex-validation`, `v2.2.0-track-a-hardened-architecture`, `v2.2.1-track-a-hardened-architecture`, `v2.3.0-track-a-ux-packaging`
+- **Target release tag:** `v2.4.0-track-a-rust-pqc`
+- **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0007](adr/0007-operator-experience-and-packaging.md), [ADR 0008](adr/0008-post-quantum-cryptography-and-crypto-agility.md), [ADR 0009](adr/0009-rust-implementation-and-fips-140-3.md), [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [compliance-mapping.md](compliance-mapping.md), [panel-playbook.md](panel-playbook.md)
 
 ## Executive summary
 
@@ -58,8 +58,11 @@ flowchart LR
     G1 --> G2["Gate 2: Rolling 6-9 mo live advisory sweep"]
     G2 --> G3["Gate 3: Dual-use symmetry check"]
     G3 --> G4["Gate 4: Precision + recall pairing"]
-    G4 --> G5["Gate 5: 1-tool-per-row license + >=20% out-of-frame budget"]
-    G5 --> PASS["Approved baseline tag"]
+    G4 --> G5["Gate 5: 1-tool-per-row + >=20% out-of-frame"]
+    G5 --> G6["Gate 6: Source-level capability proof"]
+    G6 --> G7["Gate 7: Cross-OS & protocol physics"]
+    G7 --> G8["Gate 8: Machine-checked schema & doc CI"]
+    G8 --> PASS["Approved baseline tag"]
 ```
 
 | Gate | Requirement | Pass criterion | Root cause neutralized |
@@ -100,3 +103,44 @@ To avoid turning AegisMesh v2 into a bloated 25-tool monolith, each verified fin
 3. **`Wazuh` 5.0 RC version (`ADR 0001`, `panel-playbook.md`):** Updated from `v5.0.0-rc2` (Oct 30, 2026) to **`v5.0.0-rc3` (`December 4, 2026`)**.
 4. **Cloud metadata & NAT64 egress deny list (`ADR 0004`):** Added Azure WireServer (`168.63.129.16`), OCI IMDS (`192.0.0.192`), and IPv6 NAT64 (`64:ff9b::/96`).
 5. **Defensive detection feed & sibling AOF licensing (`ADR 0004`, `ADR 0001`):** Added `ThreatDefence/agentic-attack-detections` (`MIT`) to `ADR 0004` Sec. 6 and audited sibling AOF rows in `ADR 0001` (`oritera/Cairn` `AGPL-3.0`, `0x4m4/hexstrike-ai` `MIT` wrapping 150+ mixed-license tools, `Ed1s0nZ/CyberStrikeAI` pulled / HTTP 404).
+
+---
+
+## Turn 9 `310`-query PQC RCA (`RC-PQC-1` to `RC-PQC-7`)
+
+Even after Gates 1–5 closed the Turn 1 `ARTEX` miss and 16 structural gaps (`v2.2.0`), a dedicated **`310`-query** post-quantum cryptography and Rust/FIPS audit (Turn 9) caught **seven residual root causes** — proving that reference-model presence alone (*having* a "PQC" table row) does not guarantee *implementation-level truth*:
+
+| ID | Root cause | Observed failure in `v2.3.0` | Closure in `v2.4.0` |
+| :--- | :--- | :--- | :--- |
+| **`RC-PQC-1`** | **Unverified tool capability extrapolation** | Assumed `Suricata 8` logged TLS 1.3 / QUIC `key_share` groups alongside `Zeek`. Source audit proved `src/app-layer-ssl.c` has `0` hits and `rust/src/quic/frames.rs:307` drops ext `51` values. | Designated `Zeek v9.0.2+` as authoritative passive KEM sensor (`ssl.log:curve` + `ssl_extension_key_share` script); updated `ADR 0001`, `ADR 0008`, `compliance-mapping.md`, `panel-playbook.md`. |
+| **`RC-PQC-2`** | **Wire-encryption physics blind spot** | Claimed passive spans could inventory TLS 1.3 certificate expiry (`SC-081v3`), X.509 signature algorithms, and `SPIRE` SVID issuers despite `RFC 8446 §4.4.2` encrypting `Certificate`/`CertificateVerify`. | Replaced passive-only CBOM with 5-feed `CycloneDX 1.7` (`ECMA-424`) architecture (`Zeek`, `HOST`, `ACTIVE/CT`, `PKI/ID`, optional `CI/CD`; [ADR 0008](adr/0008-post-quantum-cryptography-and-crypto-agility.md)). |
+| **`RC-PQC-3`** | **Module-certification wire conflation** | Treated FIPS 140-3 status as wire-discoverable CBOM telemetry. | Moved FIPS verification strictly to `HOST` OS flags (`/proc/sys/crypto/fips_enabled`, `FipsAlgorithmPolicy`), SBOM manifests, and `AWS-LC-FIPS v4.0` CMVP `#5595`/`#5596` ([ADR 0009](adr/0009-rust-implementation-and-fips-140-3.md)). |
+| **`RC-PQC-4`** | **U.S.-centric regulatory anchoring** | Mapped only `EO 14412` / `OMB M-26-15`, omitting global and NSS transition timelines. | Added `CNSA 2.0` (`2030/2033`), `EU CIR` (`2026/2030/2035`), `UK NCSC` (`2028/2031/2035`), `NIST SP 1800-38`, and `RFC 10024` ([compliance-mapping.md](compliance-mapping.md)). |
+| **`RC-PQC-5`** | **Unbounded per-row signature assumptions & hardcoded `*_sha256`** | Legacy `ADR 0003`/`0004` hardcoded `*_sha256` with no PQC signature sizing constraint (`ML-DSA` = `38x–72x`, `SLH-DSA-*-s` = `123x–466x`, `256f` = `779x` vs. `64 B` `Ed25519`). | Adopted self-describing `<alg>:<hex>` (`sha384:` for `CNSA 2.0`), detached `signature_set` on checkpoint batches only, periodic `SLH-DSA-*-s` WORM re-seals, and blocked `RSA-OAEP` BYOK DEK wrapping. |
+| **`RC-PQC-6`** | **Dimensionally invalid Mosca prioritization** | Risk of applying `X + Y > Z` to ephemeral auth-only certs and mixing tenant-owned vs. vendor-managed assets. | Formalized `Z = D - T_now` in years: `X + Y - Z` for confidentiality/long-lived sigs, `Y - Z` for ephemeral auth-only certs, split by `You Control` vs. `Vendor Managed` ([ADR 0007](adr/0007-operator-experience-and-packaging.md), [ADR 0008](adr/0008-post-quantum-cryptography-and-crypto-agility.md)). |
+| **`RC-PQC-7`** | **Checkbox completeness masking shallow boxes** | Gate 1 marked `ICES`, `TEE`, `snapshots`, `schemas`, and `NTS` as "present" without forcing executable boundary depth. | Added tiered **Gates 6–8** below and ran Turn 10 deep audit producing [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md) + `docs/schemas/` + `tests/test_doc_governance.py`. |
+
+## Tiered preventive gates (`Gates 6–8`) & Solo fast-follow gate
+
+Extend the original 5-gate checklist with **three depth gates** applied according to blast radius (preventing governance gridlock on trivial edits):
+
+| Gate | Tier / trigger | Mandatory pass criterion | Root cause neutralized |
+| :--- | :--- | :--- | :--- |
+| **Gate 6: Source-level capability & license proof** | Major ADRs & external tool additions | Verify claimed parser/protocol features and default flags against **upstream source code, release artifacts, or zipballs** — never marketing blurbs alone (e.g., `Suricata` `key_share`, `sublime-rules` `1,439` YAML count, `Kopia --extend-object-locks`, `rust-ear` `exp`, `cargo-vet` `#708`). | `RC-PQC-1`, `RC-PQC-7` |
+| **Gate 7: Cross-OS, crypto & protocol physics** | Any multi-OS, crypto, or OT design | Explicitly verify wire visibility (`RFC 8446 §4.4.2`, TCP `> 1,460 B` MSS fragmentation), OS gaps (Windows native NTS, macOS FIPS 140-3, `SYSTEM`/`root` snapshot bypasses), signature byte overhead, and physical safety isolation. | `RC-PQC-2`, `RC-PQC-3`, `RC-PQC-5`, `RC-PQC-6` |
+| **Gate 8: Machine-checked schema & doc governance CI** | **Every commit** touching `docs/` or `README.md` | Pass `pytest -v tests/` (including **`tests/test_doc_governance.py`**: Draft 2020-12 schema invariants, regex boundary checks, live Merkle genesis vector, link/anchor parity, `ADR 0001` exact row count & zero archived `Yes`, and regression bans on retracted overclaims) plus headless Mermaid SVG render on touched diagrams. | `RC-6`, `RC-PQC-1..7` |
+
+> **3-line Solo fast-follow gate** *(for small docs/bug fixes not adding new planes or dependencies)*:
+> 1. **Source check:** Confirm any new flag, CVE, or version against one primary upstream source (`git`/release/RFC).
+> 2. **Boundary check:** Confirm zero new un-rowed tools, zero new `AGPL`/`ELv2`/archived `Yes` entries, and zero OT `L0–L2` inline creep.
+> 3. **Automated gate:** Run `pytest -v tests/` and `git diff --check` before tagging or pushing.
+
+## Disposition ledger — 5 non-PQC shallow boxes (`Turn 10` -> `v2.4.0`)
+
+| Box ID | Priority | Subsystem | Core shallow-depth trap caught in Turn 10 | Disposition (`v2.4.0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Box 1** | **P1** | `API ICES` email inspection | `sublime-platform` retired; zero OSS MQL runtime across 25 repos; `945/1,439` (`65.7%`, `921` excl. `network.whois`) `sublime-rules` rely on proprietary stateful/ML/sandbox builtins; `librspamd-server` links patched `LGPL-3.0`. | **Resolved** — [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [ADR 0001](adr/0001-licensing-boundary.md) |
+| **Box 2** | **P1** | Confidential computing / TEE attestation | Deprecated `nvtrust` Python SDK; `SPIRE v1.16.0` lacks native TDX/SEV-SNP/GPU attestors; `Trustee` inline `header.jwk` (`broker.rs:374`) & `nonce: None` (`broker.rs:361`); `rust-ear` clears `exp`; `ES256`-only gap. | **Resolved** — [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [ADR 0001](adr/0001-licensing-boundary.md) |
+| **Box 3** | **P1** | Cross-OS endpoint snapshots & WORM | No local OS snapshot (`VSS`/`ZFS`/`Btrfs`/`APFS`) survives `SYSTEM`/`root` or BYOVD (`MaxSize` quota exhaustion, `/dev/zfs` & `BTRFS_IOC_SNAP_DESTROY` `ioctl`, `fs_snapshot_delete()`); `Kopia --extend-object-locks` is OFF by default; `Restic` lacks native S3 Object Lock. | **Resolved** — [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [compliance-mapping.md](compliance-mapping.md) |
+| **Box 4** | **P0** | Formal JSON schemas | Inline illustrative snippets lacked `additionalProperties: false`, BIPA `SB 2979` / `<= 1,095d` conditional rules, keyed-pseudonym regex, zero-float `entry_core`, and reproducible Merkle vector. | **Resolved** — `docs/schemas/*.schema.json`, [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [tests/test_doc_governance.py](../tests/test_doc_governance.py) |
+| **Box 5** | **P0** | `NTS/NTP` (`RFC 8915`) clock sync | Unspecified daemon; `crates.io` `statime 0.5.0` (PTP) vs. `ntpd = "1.9.0"` (NTS) collision; Windows has no native `RFC 8915` NTS client; `cfnts` archived; `NTPsec` `BSD-4-Clause`/`Beerware`. | **Resolved** — [ADR 0010](adr/0010-ices-tee-snapshots-schemas-and-nts.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [compliance-mapping.md](compliance-mapping.md) |
