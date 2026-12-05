@@ -61,6 +61,7 @@ Different planes carry opposite availability and security failure costs. Do not 
 | OT network sensors (Purdue Levels 0 to 2) | **Hard-locked passive** | Unidirectional TAP or SPAN with the sensor transmit (`TX`) fiber physically disconnected. Software state machine rejects transitions past `SIMULATE`. |
 | AI agent and MCP gateway (`Agentgateway`, `aegis-mcpd`) | **Fail-closed** (networked and side-effecting tools) | Control-plane loss or expired 60 to 300 second heartbeat lease (`L4` dead-man's switch) blocks all external network calls, database writes, and command execution. |
 | AI agent local read-only tools | **Fail-open with buffered audit** | Local offline read-only tools remain usable during transient network loss while writing hash-chained Merkle records to a local ring buffer. |
+| Plane 6 autonomous validation runners (`ValidationRunner`) | **Fail-closed** | Expired 60 to 300 second `L4` heartbeat lease drops host `eBPF`/TAP egress and tears down active `Firecracker` microVMs with no offline read-only carve-out ([ADR 0004](0004-continuous-autonomous-validation.md)). |
 
 ### Automated Layer 2 pre-insertion checks and bootstrap
 
@@ -79,7 +80,7 @@ Appliance provisioning supports FIDO Device Onboard (FDO) where outbound DHCP an
 Every auto-generated virtual patch carries an immutable contract: `{max_ttl: 30d, grace: 72h, verify_query}`.
 
 1. When `verify_query` returns `vulnerable_count == 0` across live SBOM and runtime inventory, the patch moves from `ENFORCE` to `DRAINING`.
-2. If no vulnerable asset reappears during the 72-hour grace window, the patch moves to `RETIRED`.
+2. If no vulnerable asset reappears during the 72-hour grace window, the patch moves to `RETIRED`. On non-OT IT rings, teams may attach the optional `fix_and_prove` validation gate ([ADR 0004](0004-continuous-autonomous-validation.md)): run pre-retirement probes against staging or a single canary stepped to `SIMULATE` (so the armed `DRAINING` rule does not mask an unpatched service); if the target remains vulnerable, abort retirement and transition `DRAINING` back to `ENFORCE`.
 3. If `max_ttl` (30 days) expires while vulnerable assets remain, the patch does not drop silently. It remains in `ENFORCE` and opens an escalated remediation ticket for renewal or exception sign-off.
 4. **Offline-laptop re-hydration guard:** An endpoint with `stale_checkin > 7d` (such as a returning laptop) can reappear after a fleet-wide virtual patch has already retired. ZTNA or NAC assigns that endpoint to a quarantine VLAN until `osquery` confirms patch status. If the host is still vulnerable, the controller re-hydrates the retired rule scoped solely to that asset and blocks transition back to the main corporate segment until remediation completes.
 
