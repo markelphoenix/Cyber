@@ -2,12 +2,12 @@
 # Strict license compliance: ZERO archived AGPL-3.0 MinIO (`rustfs >= 1.0.7` Apache-2.0 used instead).
 # Out-of-process optional adapters (`suricata`, `rspamd`) live under Docker Compose profiles and
 # communicate exclusively over IPC/files/HTTP `POST /checkv2` (never linked into core binaries).
-# NOTE: Pin every image tag to an immutable `@sha256:` OCI digest before non-local/CI execution (ADR 0006).
+# Every image tag is pinned to a verified immutable `@sha256:` multi-arch OCI index digest (ADR 0006).
 
 services:
   # Plane 4: Vector shipper/aggregator (MPL-2.0) — disk WAL, priority shedding, VRL PII tokenizer, DLQ
   vector:
-    image: timberio/vector:0.44.0-debian
+    image: timberio/vector:0.44.0-debian@sha256:f8933ff1a3ec08df45abc6130947938d98dc85792a25592ec1aa6fe83a7f562c
     restart: unless-stopped
     ports:
       - "127.0.0.1:8686:8686"
@@ -23,7 +23,7 @@ services:
 
   # Plane 4: ClickHouse hot OCSF v1.9.0 OLAP tier (Apache-2.0)
   clickhouse:
-    image: clickhouse/clickhouse-server:25.8-alpine
+    image: clickhouse/clickhouse-server:25.8-alpine@sha256:87e0a5b72f5465b18eacca7c76850e7ff551c9795c50e451f5646299e5e24146
     restart: unless-stopped
     ports:
       - "127.0.0.1:8123:8123"
@@ -38,7 +38,7 @@ services:
   # Plane 4: RustFS >= 1.0.7 S3 Object Lock WORM storage (Apache-2.0; replaces archived AGPL-3.0 MinIO)
   # Require >= 1.0.7 for CVE-2026-73288 fix (ADR 0005 Section 1).
   rustfs:
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     restart: unless-stopped
     ports:
       - "127.0.0.1:9000:9000"
@@ -63,7 +63,7 @@ services:
 
   # Optional out-of-process adapter: Rspamd 4.3.2 (Apache-2.0 w/ LGPL-3.0 contrib; HTTP POST /checkv2 only!)
   rspamd:
-    image: rspamd/rspamd:4.3.2
+    image: rspamd/rspamd:4.3.2@sha256:aa5fb5c7d82a4691799b317f2e1af45aa6aeac3158a3cfc62111c078f61a1c98
     profiles: ["ices-adapters"]
     restart: unless-stopped
     ports:
@@ -72,7 +72,7 @@ services:
   # Optional out-of-process adapter: Suricata 8.0.8 (GPLv2; EVE JSON IPC only — never link libsuricata!)
   # Note: Does NOT provide TLS 1.3 / QUIC key_share KEM telemetry (use Zeek v9.0.2+ per ADR 0008).
   suricata:
-    image: jasonish/suricata:8.0.8
+    image: jasonish/suricata:8.0.8@sha256:d5a3a1785299ab40918d465e54fedf8e3afeeedba76bb64b0cc74dbc20bda2c3
     profiles: ["network-adapters"]
     restart: unless-stopped
     command: ["-V"]

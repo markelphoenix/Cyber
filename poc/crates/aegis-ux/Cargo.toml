@@ -16,3 +16,6 @@ aegis-cbom.workspace = true
 aegis-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+p256.workspace = true

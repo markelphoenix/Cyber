@@ -3,7 +3,7 @@
 
 use aegis_core::{DigestAlgorithm, KillSwitchState};
 use aegis_mcpd::gateway::{
-    GatewayServerState, HttpGatewayPolicy, build_router, parse_p256_jwk_value,
+    DpopReplayCache, GatewayServerState, HttpGatewayPolicy, build_router, parse_p256_jwk_value,
 };
 use aegis_mcpd::{BrokerPolicy, StdioBroker};
 use aegis_recorder::{DualCheckpointSigner, FlightRecorder};
@@ -165,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             policy,
             kill_switch: Mutex::new(KillSwitchState::new(now_s, cli.lease_ttl_s)?),
             pinned_jwt_keys,
+            dpop_replay_cache: Mutex::new(DpopReplayCache::default()),
             allow_preverified_claims_header: cli.trust_upstream_claims_header,
         });
         let app = build_router(state);

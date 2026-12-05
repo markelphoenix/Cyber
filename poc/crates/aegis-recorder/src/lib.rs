@@ -623,11 +623,38 @@ impl DualCheckpointSigner {
         }
     }
 
-    /// Signs the canonical RFC 8785 JCS bytes of `checkpoint` with both `Ed25519` and `ML-DSA-65`.
+    /// Signs the canonical RFC 8785 JCS bytes of `checkpoint` with both `Ed25519` and
+    /// OS-CSPRNG-hedged `FIPS 204 ML-DSA-65` (`getrandom`).
     pub fn sign_checkpoint(
         &self,
         checkpoint: &Checkpoint,
         signed_at: &str,
+    ) -> Result<Vec<DetachedSignature>, RecorderError> {
+        let mut hedging_seed = [0u8; 32];
+        getrandom::fill(&mut hedging_seed).map_err(|e| {
+            RecorderError::Signature(format!("OS CSPRNG entropy failed for ML-DSA-65: {e}"))
+        })?;
+        self.sign_checkpoint_with_hedging_seed(checkpoint, signed_at, hedging_seed)
+    }
+
+    /// Deterministic `ML-DSA-65` checkpoint signing helper **strictly for reproducible test vectors**.
+    ///
+    /// Production callers MUST use [`Self::sign_checkpoint`], which draws fresh 32-byte OS CSPRNG
+    /// hedging entropy per signature (FIPS 204 §5.2 fault/side-channel defense).
+    pub fn sign_checkpoint_deterministic_for_test_vector(
+        &self,
+        checkpoint: &Checkpoint,
+        signed_at: &str,
+        hedging_seed: [u8; 32],
+    ) -> Result<Vec<DetachedSignature>, RecorderError> {
+        self.sign_checkpoint_with_hedging_seed(checkpoint, signed_at, hedging_seed)
+    }
+
+    fn sign_checkpoint_with_hedging_seed(
+        &self,
+        checkpoint: &Checkpoint,
+        signed_at: &str,
+        hedging_seed: [u8; 32],
     ) -> Result<Vec<DetachedSignature>, RecorderError> {
         let ckpt_val = serde_json::to_value(checkpoint)?;
         let msg = jcs_canonical_bytes_no_floats(&ckpt_val)?;
@@ -635,7 +662,7 @@ impl DualCheckpointSigner {
         let ed_sig = self.ed_signing.sign(&msg);
         let pqc_sig = self
             .pqc_sk
-            .try_sign_with_seed(&[0u8; 32], &msg, b"aegismesh-ckpt-v2.4")
+            .try_sign_with_seed(&hedging_seed, &msg, b"aegismesh-ckpt-v2.4")
             .map_err(|e| RecorderError::Signature(format!("ML-DSA-65 sign failed: {e}")))?;
         debug_assert_eq!(ed_sig.to_bytes().len(), 64);
         debug_assert_eq!(pqc_sig.len(), ml_dsa_65::SIG_LEN);
@@ -760,6 +787,44 @@ impl FlightRecorder {
             entries: Vec::new(),
             leaf_digests: Vec::new(),
         }
+    }
+
+    /// Rehydrates a persisted append-only flight recorder after strictly verifying the entire chain
+    /// (schema, RFC 8785 JCS, RFC 9162 leaf/root hashes, tenant/stream match, and dual signatures).
+    pub fn from_existing(
+        tenant_id: impl Into<String>,
+        log_stream_id: impl Into<String>,
+        alg: DigestAlgorithm,
+        signer: DualCheckpointSigner,
+        entries: Vec<MerkleFlightRecorderEntry>,
+    ) -> Result<Self, RecorderError> {
+        let tenant_id = tenant_id.into();
+        let log_stream_id = log_stream_id.into();
+        if let Some(first) = entries.first() {
+            if first.entry_core.tenant_id != tenant_id
+                || first.entry_core.log_stream_id != log_stream_id
+            {
+                return Err(RecorderError::MerkleInvariant(
+                    "persisted chain tenant_id/log_stream_id does not match recorder".to_string(),
+                ));
+            }
+            if first.leaf_digest.algorithm() != alg {
+                return Err(RecorderError::MerkleInvariant(
+                    "persisted chain digest algorithm does not match recorder".to_string(),
+                ));
+            }
+            let verifier = signer.verifier();
+            Self::verify_chain(&entries, Some(&verifier))?;
+        }
+        let leaf_digests = entries.iter().map(|e| e.leaf_digest.clone()).collect();
+        Ok(Self {
+            tenant_id,
+            log_stream_id,
+            alg,
+            signer,
+            entries,
+            leaf_digests,
+        })
     }
 
     pub fn entries(&self) -> &[MerkleFlightRecorderEntry] {
@@ -1268,5 +1333,46 @@ mod tests {
 
         rec["retention"]["max_days"] = json!(1096);
         assert!(verify_advr_json(&rec).is_err());
+    }
+
+    #[test]
+    fn default_mldsa65_signing_is_os_csprng_hedged_and_helper_is_deterministic() {
+        let signer = DualCheckpointSigner::from_seeds(
+            "kms://acme-prod/ed25519-01",
+            [0x12u8; 32],
+            "kms://acme-prod/mldsa65-01",
+            [0x34u8; 32],
+        );
+        let verifier = signer.verifier();
+        let ckpt = Checkpoint {
+            checkpoint_id: "ckpt-2026-12-05-hedge".to_string(),
+            tree_size: 1,
+            root_digest: Digest::compute(DigestAlgorithm::Sha256, b"leaf-0"),
+            issued_at: "2026-12-05T19:00:00Z".to_string(),
+            re_signed_with_slh_dsa: false,
+        };
+
+        let s1 = signer
+            .sign_checkpoint(&ckpt, "2026-12-05T19:00:00Z")
+            .unwrap();
+        let s2 = signer
+            .sign_checkpoint(&ckpt, "2026-12-05T19:00:00Z")
+            .unwrap();
+        verifier.verify_checkpoint(&ckpt, &s1).unwrap();
+        verifier.verify_checkpoint(&ckpt, &s2).unwrap();
+        // Ed25519 is deterministic by RFC 8032; ML-DSA-65 MUST randomize via OS CSPRNG hedging!
+        assert_eq!(s1[0].sig_b64, s2[0].sig_b64);
+        assert_ne!(s1[1].sig_b64, s2[1].sig_b64);
+
+        // Explicit test-vector helper produces reproducible ML-DSA-65 signatures
+        let d1 = signer
+            .sign_checkpoint_deterministic_for_test_vector(&ckpt, "2026-12-05T19:00:00Z", [0u8; 32])
+            .unwrap();
+        let d2 = signer
+            .sign_checkpoint_deterministic_for_test_vector(&ckpt, "2026-12-05T19:00:00Z", [0u8; 32])
+            .unwrap();
+        verifier.verify_checkpoint(&ckpt, &d1).unwrap();
+        assert_eq!(d1[1].sig_b64, d2[1].sig_b64);
+        assert_ne!(s1[1].sig_b64, d1[1].sig_b64);
     }
 }

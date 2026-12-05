@@ -11,7 +11,7 @@
 
 use aegis_autonomy::{AutonomyError, PolicyAutonomyController, RollbackRecord};
 use aegis_cbom::CbomSummary;
-use aegis_core::{Digest, DigestAlgorithm, WebAuthnAssertion};
+use aegis_core::{Digest, DigestAlgorithm, WebAuthnAssertion, WebAuthnVerifierPolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -126,11 +126,15 @@ fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
 }
 
 /// Executes 1-click `< 2 s` `"Oops / Undo"` rollback without ever silently suppressing the alert.
+///
+/// When `card.undo_action.requires_webauthn_be0` is `true`, both `webauthn_assertion` AND
+/// `webauthn_policy` MUST be supplied and pass cryptographic ES256/Ed25519 verification (fail-closed).
 pub fn execute_one_click_undo(
     card: &ActionCard,
     controller: &mut PolicyAutonomyController,
     operator_reason: &str,
     webauthn_assertion: Option<&WebAuthnAssertion>,
+    webauthn_policy: Option<&WebAuthnVerifierPolicy>,
     now_epoch_s: i64,
 ) -> Result<UndoAuditReceipt, UxError> {
     if card.undo_action.requires_reason && operator_reason.trim().is_empty() {
@@ -147,10 +151,13 @@ pub fn execute_one_click_undo(
         format!("undo:{}:{}", card.card_id, controller.rule_id).as_bytes(),
     );
     let approver = if card.undo_action.requires_webauthn_be0 {
-        let Some(assertion) = webauthn_assertion else {
+        let (Some(assertion), Some(policy)) = (webauthn_assertion, webauthn_policy) else {
             return Err(UxError::WebAuthnRequired);
         };
-        if !assertion.is_valid_for(&expected_hash) {
+        if assertion
+            .verify_with_policy(&expected_hash, policy)
+            .is_err()
+        {
             return Err(UxError::WebAuthnRequired);
         }
         assertion.approver_id.trim().to_string()
@@ -624,12 +631,12 @@ mod tests {
 
         // Missing reason rejected
         assert_eq!(
-            execute_one_click_undo(&card, &mut ctrl, "  ", None, 1000),
+            execute_one_click_undo(&card, &mut ctrl, "  ", None, None, 1000),
             Err(UxError::MissingUndoReason)
         );
         // Missing WebAuthn BE=0 rejected
         assert_eq!(
-            execute_one_click_undo(&card, &mut ctrl, "Verified travel", None, 1000),
+            execute_one_click_undo(&card, &mut ctrl, "Verified travel", None, None, 1000),
             Err(UxError::WebAuthnRequired)
         );
 
@@ -637,19 +644,59 @@ mod tests {
             DigestAlgorithm::Sha256,
             b"undo:card-2026-12-05-0184:rule-travel-01",
         );
-        let assertion = WebAuthnAssertion {
-            approver_id: "admin@acme.internal".into(),
-            backup_eligible: false,
-            backup_state: false,
-            user_verified: true,
-            origin: "https://console.acme.internal".into(),
-            target: "tenant-acme".into(),
-            action_hash: hash,
-            signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".into(),
-        };
-        let receipt =
-            execute_one_click_undo(&card, &mut ctrl, "Verified travel", Some(&assertion), 1000)
-                .unwrap();
+        let sk = p256::ecdsa::SigningKey::from_bytes(&[0x31u8; 32].into()).unwrap();
+        let mut policy =
+            WebAuthnVerifierPolicy::new("console.acme.internal", "https://console.acme.internal");
+        policy.enroll(
+            "admin@acme.internal",
+            aegis_core::WebAuthnPublicKey::from_p256_verifying_key(sk.verifying_key(), None),
+        );
+        let assertion = WebAuthnAssertion::sign_es256(
+            "admin@acme.internal",
+            "tenant-acme",
+            "console.acme.internal",
+            "https://console.acme.internal",
+            hash,
+            aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+            1,
+            None,
+            &sk,
+        );
+        // Missing policy fails closed even with signed assertion
+        assert_eq!(
+            execute_one_click_undo(
+                &card,
+                &mut ctrl,
+                "Verified travel",
+                Some(&assertion),
+                None,
+                1000
+            ),
+            Err(UxError::WebAuthnRequired)
+        );
+        // Tampered signature rejected
+        let mut tampered = assertion.clone();
+        tampered.signature_b64 = "QUFBQUFBQUFBQUFBQUFBQQ==".into();
+        assert_eq!(
+            execute_one_click_undo(
+                &card,
+                &mut ctrl,
+                "Verified travel",
+                Some(&tampered),
+                Some(&policy),
+                1000
+            ),
+            Err(UxError::WebAuthnRequired)
+        );
+        let receipt = execute_one_click_undo(
+            &card,
+            &mut ctrl,
+            "Verified travel",
+            Some(&assertion),
+            Some(&policy),
+            1000,
+        )
+        .unwrap();
         assert!(receipt.rollback.within_sla);
         assert_eq!(ctrl.state, AutonomyState::Simulate);
         assert!(!receipt.exception.silently_suppressed);

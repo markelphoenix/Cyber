@@ -7,10 +7,11 @@
 
 use crate::DEFAULT_HONEYPOT_TOOLS;
 use aegis_core::{
-    Digest, DigestAlgorithm, KillSwitchLevel, KillSwitchState, jcs_canonical_bytes_no_floats,
+    Digest, DigestAlgorithm, KillSwitchLevel, KillSwitchState, constant_time_eq_bytes,
+    jcs_canonical_bytes_no_floats,
 };
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -20,12 +21,25 @@ use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Maximum delegated OAuth token TTL per ADR 0003 §5 / ADR 0004 §3 (`300 s`).
 pub const MAX_DELEGATED_TOKEN_TTL_S: i64 = 300;
+
+/// RFC 9449 DPoP proof `iat` acceptable clock skew window (`+-60 s`).
+pub const DPOP_PROOF_WINDOW_S: i64 = 60;
+
+/// Default maximum live entries retained in [`DpopReplayCache`] before fail-closed rejection.
+pub const DEFAULT_DPOP_REPLAY_CACHE_MAX_ENTRIES: usize = 16_384;
+
+/// Maximum allowed length (bytes) of a DPoP proof `jti` claim.
+pub const MAX_DPOP_JTI_BYTES: usize = 256;
+
+fn default_expected_dpop_htu() -> String {
+    "https://mcp.corp.internal/mcp".to_string()
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GatewayError {
@@ -156,6 +170,10 @@ pub fn verify_wimse_chain(hops: &[WimseDelegationHop]) -> Result<Digest, Gateway
 pub struct HttpGatewayPolicy {
     pub expected_issuer: String,
     pub expected_audience: String,
+    /// Pinned RFC 9449 DPoP `htu` HTTP target URI (`scheme://host[:port]/path`, no query/fragment).
+    /// Pinned in policy rather than trusting client-controlled `Host` headers.
+    #[serde(default = "default_expected_dpop_htu")]
+    pub expected_dpop_htu: String,
     pub require_dpop: bool,
     pub pinned_digests: BTreeMap<String, String>,
     pub denied_tools: BTreeSet<String>,
@@ -170,6 +188,7 @@ impl Default for HttpGatewayPolicy {
         Self {
             expected_issuer: "https://idp.corp.internal".to_string(),
             expected_audience: "https://mcp.corp.internal/billing".to_string(),
+            expected_dpop_htu: default_expected_dpop_htu(),
             require_dpop: true,
             pinned_digests: BTreeMap::new(),
             denied_tools: BTreeSet::new(),
@@ -481,8 +500,12 @@ fn parse_semver_floor(raw: &str) -> Option<((u32, u32, u32), bool)> {
     Some(((major, minor, patch), is_prerelease))
 }
 
-/// Parses an RFC 7517 P-256 EC public JWK object and computes its verifying key + RFC 7638 thumbprint.
+/// Parses an RFC 7517 P-256 EC public JWK object (rejecting embedded private `d` parameters)
+/// and computes its verifying key + RFC 7638 thumbprint.
 pub fn parse_p256_jwk_value(v: &Value) -> Result<(VerifyingKey, String), &'static str> {
+    if v.get("d").is_some() {
+        return Err("public JWK must not contain private key parameter `d`");
+    }
     if v.get("kty").and_then(Value::as_str) != Some("EC")
         || v.get("crv").and_then(Value::as_str) != Some("P-256")
     {
@@ -553,8 +576,163 @@ fn verify_es256_access_jwt(
     serde_json::from_slice::<AuthClaims>(&p_bytes).map_err(|_| "malformed JWT claims")
 }
 
-/// Verifies an RFC 9449 `DPoP` ES256 proof JWT and returns its RFC 7638 `jkt` thumbprint.
-fn verify_dpop_proof_jwt(proof: &str, now_epoch_s: i64) -> Result<String, &'static str> {
+/// Bounded stateful RFC 9449 DPoP `jti` replay cache with exact TTL eviction (`+-60 s` window).
+///
+/// Keys entries by `(jkt, jti)` so distinct sender keys cannot collide or poison each other's
+/// `jti` namespace. After evicting expired entries (`expires_at < now_epoch_s`), if capacity is
+/// still reached the cache **fails closed** instead of evicting still-valid `jti` tokens.
+#[derive(Debug)]
+pub struct DpopReplayCache {
+    max_entries: usize,
+    entries: HashMap<String, i64>,
+    by_expiry: BTreeSet<(i64, String)>,
+}
+
+impl Default for DpopReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_DPOP_REPLAY_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl DpopReplayCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            by_expiry: BTreeSet::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Evicts all entries whose `iat + DPOP_PROOF_WINDOW_S < now_epoch_s`.
+    pub fn evict_expired(&mut self, now_epoch_s: i64) -> usize {
+        let mut evicted = 0usize;
+        while let Some((exp, _)) = self.by_expiry.first() {
+            if *exp >= now_epoch_s {
+                break;
+            }
+            if let Some((exp_removed, key)) = self.by_expiry.pop_first()
+                && self.entries.get(&key).copied() == Some(exp_removed)
+            {
+                self.entries.remove(&key);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Checks and inserts `(jkt, jti)` scoped to the proof's expiry (`iat + 60 s`).
+    pub fn check_and_insert(
+        &mut self,
+        jkt: &str,
+        jti: &str,
+        proof_iat_s: i64,
+        now_epoch_s: i64,
+    ) -> Result<(), &'static str> {
+        self.evict_expired(now_epoch_s);
+        let key = format!("{jkt}:{jti}");
+        if self.entries.contains_key(&key) {
+            return Err("dpop proof jti replayed");
+        }
+        if self.entries.len() >= self.max_entries {
+            return Err("dpop replay cache capacity exceeded");
+        }
+        let expires_at = proof_iat_s.saturating_add(DPOP_PROOF_WINDOW_S);
+        self.entries.insert(key.clone(), expires_at);
+        self.by_expiry.insert((expires_at, key));
+        Ok(())
+    }
+}
+
+/// Normalizes an RFC 9449 §4.2 `htu` URI (scheme + host + optional non-default port + exact path),
+/// strictly rejecting any query string (`?`), fragment (`#`), userinfo (`@`), or whitespace.
+pub fn canonicalize_dpop_htu(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid dpop htu");
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err("dpop htu must not contain query or fragment");
+    }
+    let (scheme_raw, rest) = raw.split_once("://").ok_or("dpop htu missing scheme")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("dpop htu scheme must be http or https");
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid dpop htu authority");
+    }
+    let (host_lower, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6, tail) = after_bracket
+            .split_once(']')
+            .ok_or("invalid IPv6 host in dpop htu")?;
+        if v6.is_empty() {
+            return Err("empty IPv6 host in dpop htu");
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p_str = tail.strip_prefix(':').ok_or("invalid port in dpop htu")?;
+            let p: u16 = p_str.parse().map_err(|_| "invalid port in dpop htu")?;
+            if p == 0 {
+                return Err("invalid port in dpop htu");
+            }
+            Some(p)
+        };
+        (format!("[{}]", v6.to_ascii_lowercase()), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err("invalid host in dpop htu");
+        }
+        let p: u16 = p_str.parse().map_err(|_| "invalid port in dpop htu")?;
+        if p == 0 {
+            return Err("invalid port in dpop htu");
+        }
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port_suffix = match port_opt {
+        Some(p) if p != default_port => format!(":{p}"),
+        _ => String::new(),
+    };
+    Ok(format!("{scheme}://{host_lower}{port_suffix}{path}"))
+}
+
+/// Computes RFC 9449 §4.2 `ath` access-token hash: `base64url_nopad(SHA-256(ASCII(access_token)))`.
+pub fn compute_dpop_ath(access_token: &str) -> String {
+    let digest = Digest::compute(DigestAlgorithm::Sha256, access_token.as_bytes());
+    B64URL.encode(digest.raw_bytes())
+}
+
+/// Verifies an RFC 9449 `DPoP` ES256 proof JWT (`htm`, canonical exact `htu` without query/fragment,
+/// `ath` SHA-256 access-token binding, `iat` within `+-60 s`, and single-use `jti` replay cache)
+/// and returns its RFC 7638 `jkt` thumbprint.
+pub fn verify_dpop_proof_jwt(
+    proof: &str,
+    expected_htm: &str,
+    expected_htu: &str,
+    presented_access_token: &str,
+    now_epoch_s: i64,
+    replay_cache: &mut DpopReplayCache,
+) -> Result<String, &'static str> {
+    let canonical_expected_htu = canonicalize_dpop_htu(expected_htu)?;
+    if presented_access_token.is_empty() || !presented_access_token.is_ascii() {
+        return Err("invalid access token for dpop ath");
+    }
+
     let mut parts = proof.split('.');
     let h_b64 = parts.next().ok_or("malformed dpop")?;
     let p_b64 = parts.next().ok_or("malformed dpop")?;
@@ -572,6 +750,11 @@ fn verify_dpop_proof_jwt(proof: &str, now_epoch_s: i64) -> Result<String, &'stat
     {
         return Err("invalid dpop alg/typ");
     }
+    for bad in ["jku", "x5u", "x5c", "crit"] {
+        if h_obj.contains_key(bad) {
+            return Err("forbidden dpop jws header");
+        }
+    }
     let jwk = h_obj.get("jwk").ok_or("missing dpop jwk")?;
     let (vk, jkt) = parse_p256_jwk_value(jwk)?;
     let sig_bytes = B64URL
@@ -588,16 +771,42 @@ fn verify_dpop_proof_jwt(proof: &str, now_epoch_s: i64) -> Result<String, &'stat
         .decode(p_b64.as_bytes())
         .map_err(|_| "bad dpop body")?;
     let payload: Value = serde_json::from_slice(&p_bytes).map_err(|_| "bad dpop json")?;
-    if payload.get("htm").and_then(Value::as_str) != Some("POST") {
-        return Err("dpop htm must be POST");
+    if payload.get("htm").and_then(Value::as_str) != Some(expected_htm) {
+        return Err("dpop htm mismatch");
+    }
+    let htu_raw = payload
+        .get("htu")
+        .and_then(Value::as_str)
+        .ok_or("missing dpop htu")?;
+    let canonical_htu = canonicalize_dpop_htu(htu_raw)?;
+    if canonical_htu != canonical_expected_htu {
+        return Err("dpop htu mismatch");
+    }
+    let ath = payload
+        .get("ath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing dpop ath")?;
+    let expected_ath = compute_dpop_ath(presented_access_token);
+    if !constant_time_eq_bytes(ath.as_bytes(), expected_ath.as_bytes()) {
+        return Err("dpop ath mismatch");
     }
     let iat = payload
         .get("iat")
         .and_then(Value::as_i64)
         .ok_or("missing dpop iat")?;
-    if (i128::from(now_epoch_s) - i128::from(iat)).abs() > 60 {
+    if (i128::from(now_epoch_s) - i128::from(iat)).abs() > i128::from(DPOP_PROOF_WINDOW_S) {
         return Err("dpop proof stale or future");
     }
+    let jti = payload
+        .get("jti")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= MAX_DPOP_JTI_BYTES)
+        .ok_or("missing or invalid dpop jti")?;
+
+    // Record jti ONLY after signature, htm, htu, ath, and iat are all verified so unauthenticated
+    // malformed proofs cannot consume replay cache capacity.
+    replay_cache.check_and_insert(&jkt, jti, iat, now_epoch_s)?;
     Ok(jkt)
 }
 
@@ -606,8 +815,10 @@ fn verify_dpop_proof_jwt(proof: &str, now_epoch_s: i64) -> Result<String, &'stat
 pub struct GatewayServerState {
     pub policy: HttpGatewayPolicy,
     pub kill_switch: Mutex<KillSwitchState>,
-    /// Out-of-band pinned ES256 JWKS (`kid -> VerifyingKey`) for `Authorization: Bearer/DPoP <jwt>`.
+    /// Out-of-band pinned ES256 JWKS (`kid -> VerifyingKey`) for `Authorization: DPoP/Bearer <jwt>`.
     pub pinned_jwt_keys: BTreeMap<String, VerifyingKey>,
+    /// Bounded stateful RFC 9449 DPoP `jti` replay cache with `+-60 s` TTL eviction.
+    pub dpop_replay_cache: Mutex<DpopReplayCache>,
     /// Fail-closed default (`false`): rejects unsigned `x-verified-claims-json` unless explicitly
     /// enabled behind an authenticated mTLS upstream `Agentgateway`.
     pub allow_preverified_claims_header: bool,
@@ -619,6 +830,7 @@ impl GatewayServerState {
             policy,
             kill_switch: Mutex::new(kill_switch),
             pinned_jwt_keys: BTreeMap::new(),
+            dpop_replay_cache: Mutex::new(DpopReplayCache::default()),
             allow_preverified_claims_header: false,
         }
     }
@@ -633,6 +845,7 @@ pub fn build_router(state: Arc<GatewayServerState>) -> Router {
 
 async fn handle_mcp_post(
     State(state): State<Arc<GatewayServerState>>,
+    method: Method,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -641,60 +854,95 @@ async fn handle_mcp_post(
 
     // Prefer cryptographic ES256 JWT verification via pinned JWKS; reject spoofable
     // `x-verified-claims-json` unless `allow_preverified_claims_header` is explicitly enabled.
-    let (claims, verified_dpop_jkt): (AuthClaims, Option<String>) =
-        if !state.pinned_jwt_keys.is_empty() {
-            let Some(auth) = h_str("authorization") else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "missing Authorization token"})),
-                )
-                    .into_response();
-            };
-            let token = auth
-                .strip_prefix("DPoP ")
-                .or_else(|| auth.strip_prefix("Bearer "))
-                .unwrap_or("");
-            let claims = match verify_es256_access_jwt(token, &state.pinned_jwt_keys) {
-                Ok(c) => c,
-                Err(reason) => {
-                    return (StatusCode::UNAUTHORIZED, Json(json!({"error": reason})))
+    let (claims, verified_dpop_jkt): (AuthClaims, Option<String>) = if !state
+        .pinned_jwt_keys
+        .is_empty()
+    {
+        let Some(auth) = h_str("authorization") else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "missing Authorization token"})),
+            )
+                .into_response();
+        };
+        let (is_dpop_scheme, token) = if let Some(tok) = auth.strip_prefix("DPoP ") {
+            (true, tok)
+        } else if let Some(tok) = auth.strip_prefix("Bearer ") {
+            (false, tok)
+        } else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unsupported Authorization scheme"})),
+            )
+                .into_response();
+        };
+        if state.policy.require_dpop && !is_dpop_scheme {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Authorization scheme must be DPoP (RFC 9449 §7.1)"})),
+            )
+                .into_response();
+        }
+        let claims = match verify_es256_access_jwt(token, &state.pinned_jwt_keys) {
+            Ok(c) => c,
+            Err(reason) => {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": reason}))).into_response();
+            }
+        };
+        let dpop_jkt = match h_str("dpop") {
+            Some(proof) => {
+                if !is_dpop_scheme {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "DPoP proof requires Authorization: DPoP scheme"})),
+                    )
                         .into_response();
                 }
-            };
-            let dpop_jkt = match h_str("dpop") {
-                Some(proof) => match verify_dpop_proof_jwt(proof, now_s) {
+                let mut cache = state
+                    .dpop_replay_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match verify_dpop_proof_jwt(
+                    proof,
+                    method.as_str(),
+                    &state.policy.expected_dpop_htu,
+                    token,
+                    now_s,
+                    &mut cache,
+                ) {
                     Ok(jkt) => Some(jkt),
                     Err(reason) => {
                         return (StatusCode::UNAUTHORIZED, Json(json!({"error": reason})))
                             .into_response();
                     }
-                },
-                None => None,
-            };
-            (claims, dpop_jkt)
-        } else if state.allow_preverified_claims_header {
-            let Some(claims_json) = h_str("x-verified-claims-json") else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "missing verified auth claims"})),
-                )
-                    .into_response();
-            };
-            let Ok(claims) = serde_json::from_str::<AuthClaims>(claims_json) else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "malformed auth claims"})),
-                )
-                    .into_response();
-            };
-            (claims, h_str("x-dpop-jkt").map(str::to_string))
-        } else {
+                }
+            }
+            None => None,
+        };
+        (claims, dpop_jkt)
+    } else if state.allow_preverified_claims_header {
+        let Some(claims_json) = h_str("x-verified-claims-json") else {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "no pinned JWT verification key configured (fail-closed)"})),
+                Json(json!({"error": "missing verified auth claims"})),
             )
                 .into_response();
         };
+        let Ok(claims) = serde_json::from_str::<AuthClaims>(claims_json) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "malformed auth claims"})),
+            )
+                .into_response();
+        };
+        (claims, h_str("x-dpop-jkt").map(str::to_string))
+    } else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "no pinned JWT verification key configured (fail-closed)"})),
+        )
+            .into_response();
+    };
 
     let mut upstream_headers = BTreeMap::new();
     for (k, v) in &headers {
@@ -990,5 +1238,196 @@ mod tests {
         assert!(check_mcp_cve_floor("litellm", "1.84.0-rc1").is_some());
         assert!(check_mcp_cve_floor("litellm", "1.84.0").is_none());
         assert!(check_mcp_cve_floor_strict("litellm", "not-a-version").is_err());
+    }
+
+    #[test]
+    fn rfc9449_dpop_enforces_htu_ath_jti_replay_ttl_and_capacity() {
+        use p256::ecdsa::SigningKey;
+        use p256::ecdsa::signature::Signer;
+
+        let sk = SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap();
+        let ep = sk.verifying_key().to_sec1_point(false);
+        let bytes = ep.as_bytes();
+        let jwk = json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": B64URL.encode(&bytes[1..33]),
+            "y": B64URL.encode(&bytes[33..65]),
+        });
+        let (_, expected_jkt) = parse_p256_jwk_value(&jwk).unwrap();
+
+        let mint = |hdr: Value, body: Value| -> String {
+            let input = format!(
+                "{}.{}",
+                B64URL.encode(serde_json::to_vec(&hdr).unwrap()),
+                B64URL.encode(serde_json::to_vec(&body).unwrap())
+            );
+            let sig: Signature = sk.sign(input.as_bytes());
+            format!("{input}.{}", B64URL.encode(sig.to_bytes()))
+        };
+
+        let now = 1_796_497_200;
+        let expected_htu = "https://mcp.corp.internal/mcp";
+        let access_token = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig";
+        let ath = compute_dpop_ath(access_token);
+        let hdr = json!({"alg": "ES256", "typ": "dpop+jwt", "jwk": jwk});
+
+        let mut cache = DpopReplayCache::new(2);
+
+        // 1. Valid proof succeeds (scheme/host case + default :443 port normalize cleanly)
+        let ok_proof = mint(
+            hdr.clone(),
+            json!({"htm": "POST", "htu": "HTTPS://MCP.CORP.INTERNAL:443/mcp", "ath": ath, "iat": now, "jti": "jti-ok-1"}),
+        );
+        let got_jkt = verify_dpop_proof_jwt(
+            &ok_proof,
+            "POST",
+            expected_htu,
+            access_token,
+            now,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(got_jkt, expected_jkt);
+        assert_eq!(cache.len(), 1);
+
+        // 2. Replayed jti rejected immediately
+        assert_eq!(
+            verify_dpop_proof_jwt(
+                &ok_proof,
+                "POST",
+                expected_htu,
+                access_token,
+                now + 5,
+                &mut cache
+            ),
+            Err("dpop proof jti replayed")
+        );
+
+        // 3. Wrong htu (path, host, scheme, query string, fragment) rejected without polluting cache
+        for bad_htu in [
+            "https://mcp.corp.internal/other",
+            "https://evil.corp.internal/mcp",
+            "http://mcp.corp.internal/mcp",
+            "https://mcp.corp.internal/mcp?foo=bar",
+            "https://mcp.corp.internal/mcp#frag",
+            "https://mcp.corp.internal:8443/mcp",
+        ] {
+            let p = mint(
+                hdr.clone(),
+                json!({"htm": "POST", "htu": bad_htu, "ath": ath, "iat": now, "jti": "jti-bad-htu"}),
+            );
+            assert!(
+                verify_dpop_proof_jwt(&p, "POST", expected_htu, access_token, now, &mut cache)
+                    .is_err(),
+                "expected bad htu `{bad_htu}` to fail"
+            );
+        }
+        assert_eq!(cache.len(), 1);
+
+        // 4. Missing or wrong ath rejected
+        let missing_ath = mint(
+            hdr.clone(),
+            json!({"htm": "POST", "htu": expected_htu, "iat": now, "jti": "jti-no-ath"}),
+        );
+        assert_eq!(
+            verify_dpop_proof_jwt(
+                &missing_ath,
+                "POST",
+                expected_htu,
+                access_token,
+                now,
+                &mut cache
+            ),
+            Err("missing dpop ath")
+        );
+        let wrong_ath = mint(
+            hdr.clone(),
+            json!({"htm": "POST", "htu": expected_htu, "ath": compute_dpop_ath("different.token.val"), "iat": now, "jti": "jti-bad-ath"}),
+        );
+        assert_eq!(
+            verify_dpop_proof_jwt(
+                &wrong_ath,
+                "POST",
+                expected_htu,
+                access_token,
+                now,
+                &mut cache
+            ),
+            Err("dpop ath mismatch")
+        );
+
+        // 5. Private key `d` embedded in header.jwk rejected (RFC 9449 §4.3)
+        let mut priv_jwk = jwk.clone();
+        priv_jwk["d"] = json!(B64URL.encode([0x42u8; 32]));
+        let priv_proof = mint(
+            json!({"alg": "ES256", "typ": "dpop+jwt", "jwk": priv_jwk}),
+            json!({"htm": "POST", "htu": expected_htu, "ath": ath, "iat": now, "jti": "jti-priv"}),
+        );
+        assert!(
+            verify_dpop_proof_jwt(
+                &priv_proof,
+                "POST",
+                expected_htu,
+                access_token,
+                now,
+                &mut cache
+            )
+            .is_err()
+        );
+
+        // 6. Stale / future iat outside +-60 s rejected
+        for bad_iat in [now - 61, now + 61] {
+            let p = mint(
+                hdr.clone(),
+                json!({"htm": "POST", "htu": expected_htu, "ath": ath, "iat": bad_iat, "jti": "jti-time"}),
+            );
+            assert_eq!(
+                verify_dpop_proof_jwt(&p, "POST", expected_htu, access_token, now, &mut cache),
+                Err("dpop proof stale or future")
+            );
+        }
+
+        // 7. Bounded cache fails closed at capacity (2), then accepts after TTL eviction (now + 61)
+        let ok2 = mint(
+            hdr.clone(),
+            json!({"htm": "POST", "htu": expected_htu, "ath": ath, "iat": now, "jti": "jti-ok-2"}),
+        );
+        assert!(
+            verify_dpop_proof_jwt(&ok2, "POST", expected_htu, access_token, now, &mut cache)
+                .is_ok()
+        );
+        let ok3_full = mint(
+            hdr.clone(),
+            json!({"htm": "POST", "htu": expected_htu, "ath": ath, "iat": now, "jti": "jti-ok-3"}),
+        );
+        assert_eq!(
+            verify_dpop_proof_jwt(
+                &ok3_full,
+                "POST",
+                expected_htu,
+                access_token,
+                now,
+                &mut cache
+            ),
+            Err("dpop replay cache capacity exceeded")
+        );
+        let later = now + 61;
+        let ok_after_ttl = mint(
+            hdr,
+            json!({"htm": "POST", "htu": expected_htu, "ath": ath, "iat": later, "jti": "jti-ok-4"}),
+        );
+        assert!(
+            verify_dpop_proof_jwt(
+                &ok_after_ttl,
+                "POST",
+                expected_htu,
+                access_token,
+                later,
+                &mut cache
+            )
+            .is_ok()
+        );
+        assert_eq!(cache.len(), 1);
     }
 }

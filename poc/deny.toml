@@ -16,7 +16,8 @@ confidence-threshold = 0.8
 # Narrowly scoped transitive permissive exceptions are declared via `[[licenses.exceptions]]` below:
 #   - `BlueOak-1.0.0`: `minicbor*` only (pulled by `veraison/rust-ear v0.6.0` -> `cmw`)
 #   - `Zlib`: `foldhash` only (pulled by `hashbrown`)
-#   - `Unicode-3.0`: ICU/IDNA Unicode data tables (`icu_*`, `unicode-ident`)
+#   - `Unicode-3.0`: strictly scoped to ICU4X (`icu_*`, `litemap`, `potential_utf`, `tinystr`,
+#     `writeable`, `yoke*`, `zerofrom*`, `zerotrie`, `zerovec*`) and `unicode-ident` data tables
 # Zero AGPL/GPL/LGPL-only/SSPL/ELv2/BSL-only/CDDL/FoxIO crates exist in Cargo.lock.
 allow = [
     "Apache-2.0",
@@ -27,7 +28,6 @@ allow = [
     "MIT-0",
     "MPL-2.0",
     "OpenSSL",
-    "Unicode-3.0",
 ]
 
 [[licenses.exceptions]]
@@ -45,6 +45,82 @@ allow = ["BlueOak-1.0.0"]
 [[licenses.exceptions]]
 name = "minicbor-serde"
 allow = ["BlueOak-1.0.0"]
+
+[[licenses.exceptions]]
+name = "icu_collections"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_locale_core"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_normalizer"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_normalizer_data"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_properties"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_properties_data"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "icu_provider"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "litemap"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "potential_utf"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "tinystr"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "unicode-ident"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "writeable"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "yoke"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "yoke-derive"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerofrom"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerofrom-derive"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerotrie"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerovec"
+allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "zerovec-derive"
+allow = ["Unicode-3.0"]
 
 # Reference template per ADR 0009 Section 4 when Phase 2 links temporalio/sdk-rust v1.3.0:
 # All 9 published temporalio-* crates report non-standard crates.io license metadata

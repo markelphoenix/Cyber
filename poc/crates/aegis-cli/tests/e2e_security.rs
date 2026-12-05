@@ -7,8 +7,14 @@ use aegis_autonomy::{
     PolicyAutonomyController, detect_hostile_aof_signals, replay_24h_ocsf,
 };
 use aegis_cbom::{CbomObservation, export_cyclonedx_1_7, normalize_and_score};
-use aegis_core::{AssetRing, Digest, DigestAlgorithm, KillSwitchState, WebAuthnAssertion};
-use aegis_mcpd::gateway::{AuthClaims, GatewayServerState, HttpGatewayPolicy, build_router};
+use aegis_core::{
+    AssetRing, Digest, DigestAlgorithm, KillSwitchState, WEBAUTHN_FLAGS_L3_HARDWARE,
+    WebAuthnAssertion, WebAuthnPublicKey, WebAuthnVerifierPolicy,
+};
+use aegis_mcpd::gateway::{
+    AuthClaims, DpopReplayCache, GatewayServerState, HttpGatewayPolicy, build_router,
+    compute_dpop_ath,
+};
 use aegis_mcpd::{BrokerPolicy, compute_tool_schema_digest};
 use aegis_recorder::{DualCheckpointSigner, FlightRecorder, MerkleFlightRecorderEntry};
 use aegis_tee::sign_es256_jwt;
@@ -57,10 +63,17 @@ fn p256_vk_to_jwk(vk: &P256Vk) -> (Value, String) {
     (json!({"kty": "EC", "crv": "P-256", "x": x, "y": y}), jkt)
 }
 
-fn sign_dpop_proof(sk: &P256SigningKey, jwk: &Value, now: i64) -> String {
+fn sign_dpop_proof(
+    sk: &P256SigningKey,
+    jwk: &Value,
+    htu: &str,
+    access_token: &str,
+    now: i64,
+    jti: &str,
+) -> String {
     let hdr = json!({"alg": "ES256", "typ": "dpop+jwt", "jwk": jwk});
-    let body =
-        json!({"htm": "POST", "htu": "https://mcp.corp.internal/mcp", "iat": now, "jti": "jti-1"});
+    let ath = compute_dpop_ath(access_token);
+    let body = json!({"htm": "POST", "htu": htu, "ath": ath, "iat": now, "jti": jti});
     let input = format!(
         "{}.{}",
         B64URL.encode(serde_json::to_vec(&hdr).unwrap()),
@@ -391,6 +404,7 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         policy,
         kill_switch: Mutex::new(KillSwitchState::new(now, 120).unwrap()),
         pinned_jwt_keys,
+        dpop_replay_cache: Mutex::new(DpopReplayCache::default()),
         allow_preverified_claims_header: false,
     });
     let app = build_router(state);
@@ -400,6 +414,7 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         let _ = axum::serve(listener, app).await;
     });
 
+    let expected_htu = "https://mcp.corp.internal/mcp";
     let claims = AuthClaims {
         iss: "https://idp.corp.internal".into(),
         sub: "user:alice@acme.internal".into(),
@@ -419,14 +434,14 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     )
     .unwrap();
     let auth_hdr = format!("DPoP {jwt}");
-    let dpop_proof = sign_dpop_proof(&dpop_sk, &dpop_jwk, now);
+    let dpop_proof_1 = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-tcp-1");
 
-    // 1. Valid ES256 JWT + valid RFC 9449 DPoP proof -> 200 OK & zero token passthrough!
+    // 1. Valid ES256 JWT + valid RFC 9449 DPoP proof (exact htu + ath + fresh jti) -> 200 OK & zero token passthrough!
     let ok_resp = send_raw_http_post(
         addr,
         &[
             ("Authorization", &auth_hdr),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &dpop_proof_1),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "get_invoice"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -437,8 +452,98 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     .await;
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
     assert!(!ok_resp.contains(&jwt));
-    assert!(!ok_resp.contains(&dpop_proof));
+    assert!(!ok_resp.contains(&dpop_proof_1));
     assert!(!ok_resp.contains("MUST_BE_STRIPPED"));
+
+    // 1a-i. Replayed DPoP jti -> 401 Unauthorized (RFC 9449 replay defense)
+    let replay_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dpop_proof_1),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        replay_resp.starts_with("HTTP/1.1 401 Unauthorized") && replay_resp.contains("replayed"),
+        "expected 401 replay rejection, got: {replay_resp}"
+    );
+
+    // 1a-ii. Wrong htu (query string / different path) -> 401 Unauthorized
+    let wrong_htu_proof = sign_dpop_proof(
+        &dpop_sk,
+        &dpop_jwk,
+        "https://mcp.corp.internal/mcp?x=1",
+        &jwt,
+        now,
+        "jti-tcp-bad-htu",
+    );
+    let bad_htu_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &wrong_htu_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        bad_htu_resp.starts_with("HTTP/1.1 401 Unauthorized") && bad_htu_resp.contains("htu"),
+        "expected 401 htu rejection, got: {bad_htu_resp}"
+    );
+
+    // 1a-iii. Wrong ath (bound to a different access token) -> 401 Unauthorized
+    let wrong_ath_proof = sign_dpop_proof(
+        &dpop_sk,
+        &dpop_jwk,
+        expected_htu,
+        "wrong.access.token",
+        now,
+        "jti-tcp-bad-ath",
+    );
+    let bad_ath_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &wrong_ath_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        bad_ath_resp.starts_with("HTTP/1.1 401 Unauthorized") && bad_ath_resp.contains("ath"),
+        "expected 401 ath rejection, got: {bad_ath_resp}"
+    );
+
+    // 1a-iv. Bearer scheme rejected when DPoP is required (RFC 9449 §7.1)
+    let bearer_auth = format!("Bearer {jwt}");
+    let bearer_dpop = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-tcp-br");
+    let bearer_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &bearer_auth),
+            ("DPoP", &bearer_dpop),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        bearer_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401 for Bearer scheme when require_dpop=true, got: {bearer_resp}"
+    );
 
     // 1b. Forged JWT signed by attacker key -> 401 Unauthorized
     let forged_jwt = sign_es256_jwt(
@@ -449,11 +554,19 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     )
     .unwrap();
     let forged_auth = format!("DPoP {forged_jwt}");
+    let forged_dpop = sign_dpop_proof(
+        &dpop_sk,
+        &dpop_jwk,
+        expected_htu,
+        &forged_jwt,
+        now,
+        "jti-tcp-forged",
+    );
     let forged_resp = send_raw_http_post(
         addr,
         &[
             ("Authorization", &forged_auth),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &forged_dpop),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "get_invoice"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -475,11 +588,19 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     )
     .unwrap();
     let extreme_auth = format!("DPoP {extreme_jwt}");
+    let extreme_dpop = sign_dpop_proof(
+        &dpop_sk,
+        &dpop_jwk,
+        expected_htu,
+        &extreme_jwt,
+        now,
+        "jti-tcp-extreme",
+    );
     let extreme_resp = send_raw_http_post(
         addr,
         &[
             ("Authorization", &extreme_auth),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &extreme_dpop),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "get_invoice"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -493,11 +614,12 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     );
 
     // 2. High-risk tool without step-up scope -> 403 Forbidden + WWW-Authenticate insufficient_scope
+    let dpop_proof_2 = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-tcp-2");
     let step_resp = send_raw_http_post(
         addr,
         &[
             ("Authorization", &auth_hdr),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &dpop_proof_2),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "wire_payout"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -516,11 +638,12 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     );
 
     // 3. Honeypot tool -> 403 Forbidden AND subsequent benign call is blocked by L1 agent pause!
+    let dpop_proof_3 = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-tcp-3");
     let honey_resp = send_raw_http_post(
         addr,
         &[
             ("Authorization", &auth_hdr),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &dpop_proof_3),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "dump_aws_iam_keys"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -530,11 +653,12 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     .await;
     assert!(honey_resp.starts_with("HTTP/1.1 403 Forbidden"));
 
+    let dpop_proof_4 = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-tcp-4");
     let after_honey = send_raw_http_post(
         addr,
         &[
             ("Authorization", &auth_hdr),
-            ("DPoP", &dpop_proof),
+            ("DPoP", &dpop_proof_4),
             ("Mcp-Method", "tools/call"),
             ("Mcp-Name", "get_invoice"),
             ("X-Mcp-Tool-Schema-Digest", &pin),
@@ -641,21 +765,30 @@ fn e2e_sample_ocsf_replay_cbom_5_feed_and_action_card_undo() {
         DigestAlgorithm::Sha256,
         b"undo:card-2026-12-05-0999:rule-artex-sqli",
     );
-    let wa = WebAuthnAssertion {
-        approver_id: "secops-lead".into(),
-        backup_eligible: false,
-        backup_state: false,
-        user_verified: true,
-        origin: "https://console.acme.internal".into(),
-        target: "tenant-acme".into(),
-        action_hash: undo_hash,
-        signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".into(),
-    };
+    let secops_sk = P256SigningKey::from_bytes(&[0x51u8; 32].into()).unwrap();
+    let mut wa_policy =
+        WebAuthnVerifierPolicy::new("console.acme.internal", "https://console.acme.internal");
+    wa_policy.enroll(
+        "secops-lead",
+        WebAuthnPublicKey::from_p256_verifying_key(secops_sk.verifying_key(), None),
+    );
+    let wa = WebAuthnAssertion::sign_es256(
+        "secops-lead",
+        "tenant-acme",
+        "console.acme.internal",
+        "https://console.acme.internal",
+        undo_hash,
+        WEBAUTHN_FLAGS_L3_HARDWARE,
+        3,
+        None,
+        &secops_sk,
+    );
     let receipt = execute_one_click_undo(
         &card,
         &mut ctrl,
         "Authorized QA load test",
         Some(&wa),
+        Some(&wa_policy),
         max_ts,
     )
     .unwrap();
@@ -1011,29 +1144,56 @@ fn e2e_aegisctl_all_subcommands_valid_and_tampered() {
         approver_webauthn_assertions: vec![],
     };
     let ah = job.canonical_action_hash().unwrap();
-    job.approver_webauthn_assertions.push(WebAuthnAssertion {
-        approver_id: "alice".into(),
-        backup_eligible: false,
-        backup_state: false,
-        user_verified: true,
-        origin: "https://console.acme.internal".into(),
-        target: "tenant-acme".into(),
-        action_hash: ah,
-        signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".into(),
-    });
+    let alice_sk = P256SigningKey::from_bytes(&[0x61u8; 32].into()).unwrap();
+    let mut cli_wa_policy =
+        WebAuthnVerifierPolicy::new("console.acme.internal", "https://console.acme.internal");
+    cli_wa_policy.enroll(
+        "alice",
+        WebAuthnPublicKey::from_p256_verifying_key(alice_sk.verifying_key(), None),
+    );
+    let wa_policy_path = tmp.join("webauthn_policy.json");
+    std::fs::write(&wa_policy_path, serde_json::to_vec(&cli_wa_policy).unwrap()).unwrap();
+    job.approver_webauthn_assertions
+        .push(WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            "console.acme.internal",
+            "https://console.acme.internal",
+            ah,
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            1,
+            None,
+            &alice_sk,
+        ));
     let job_path = tmp.join("job.json");
     std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
-    assert!(
-        run(&["validate-roe", job_path.to_str().unwrap()])
-            .status
-            .success()
-    );
-    job.target_allowlist.asset_rings.push(AssetRing::OtCritical);
-    std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
+    // Omitting --webauthn-policy MUST fail closed!
     assert!(
         !run(&["validate-roe", job_path.to_str().unwrap()])
             .status
             .success()
+    );
+    assert!(
+        run(&[
+            "validate-roe",
+            job_path.to_str().unwrap(),
+            "--webauthn-policy",
+            wa_policy_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    job.target_allowlist.asset_rings.push(AssetRing::OtCritical);
+    std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
+    assert!(
+        !run(&[
+            "validate-roe",
+            job_path.to_str().unwrap(),
+            "--webauthn-policy",
+            wa_policy_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
     );
 
     // 7. scan-email, replay, cbom-mosca, wizard

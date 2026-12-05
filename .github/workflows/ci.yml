@@ -141,7 +141,7 @@ jobs:
           '
 
   config-validation:
-    name: Docker Compose & Vector VRL Config Validation
+    name: Docker Compose, Vector, Zeek, CEL & Statime Config Validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,5 +152,116 @@ jobs:
           docker run --rm \
             -v "$PWD/poc/config/vector/vector.toml:/etc/vector/vector.toml:ro" \
             -v "$PWD/poc/data/sample_ocsf_24h.ndjson:/etc/vector/sample_ocsf_24h.ndjson:ro" \
-            timberio/vector:0.44.0-debian \
+            timberio/vector:0.44.0-debian@sha256:f8933ff1a3ec08df45abc6130947938d98dc85792a25592ec1aa6fe83a7f562c \
             validate --no-environment /etc/vector/vector.toml
+      - name: Parse-check Zeek 9.0.2 PQC key_share script
+        run: |
+          docker run --rm \
+            -v "$PWD/poc/config/zeek/pqc_key_share.zeek:/etc/zeek/pqc_key_share.zeek:ro" \
+            zeek/zeek:9.0.2@sha256:3e411089767bdcb3c5e6c07c1326d8bbad95a7a5515c7fc345ca48373ca66366 \
+            zeek --parse-only /etc/zeek/pqc_key_share.zeek
+      - name: Compile and evaluate MCP CEL policy with google/cel-go
+        run: |
+          tmpdir=$(mktemp -d)
+          cat <<'EOF' > "$tmpdir/main.go"
+          package main
+
+          import (
+              "fmt"
+              "os"
+
+              "github.com/google/cel-go/cel"
+          )
+
+          func main() {
+              srcBytes, err := os.ReadFile(os.Args[1])
+              if err != nil {
+                  panic(err)
+              }
+              env, err := cel.NewEnv(
+                  cel.Variable("request", cel.MapType(cel.StringType, cel.DynType)),
+                  cel.Variable("tool", cel.MapType(cel.StringType, cel.StringType)),
+                  cel.Variable("policy", cel.MapType(cel.StringType, cel.DynType)),
+              )
+              if err != nil {
+                  panic(err)
+              }
+              ast, issues := env.Compile(string(srcBytes))
+              if issues != nil && issues.Err() != nil {
+                  fmt.Fprintf(os.Stderr, "CEL compile error: %v\n", issues.Err())
+                  os.Exit(1)
+              }
+              if ast.OutputType() != cel.BoolType {
+                  fmt.Fprintf(os.Stderr, "CEL policy must evaluate to bool, got %v\n", ast.OutputType())
+                  os.Exit(1)
+              }
+              prg, err := env.Program(ast)
+              if err != nil {
+                  panic(err)
+              }
+              pin := "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+              cases := []struct {
+                  name string
+                  aud  []string
+                  tool string
+                  dig  string
+                  want bool
+              }{
+                  {"valid_call", []string{"https://mcp.corp.internal/billing"}, "get_invoice", pin, true},
+                  {"wrong_aud_prefix_spoof", []string{"https://mcp.corp.internal/billing-evil"}, "get_invoice", pin, false},
+                  {"honeypot_denied", []string{"https://mcp.corp.internal/billing"}, "export_payroll_csv", pin, false},
+                  {"digest_mismatch", []string{"https://mcp.corp.internal/billing"}, "get_invoice", "sha256:0000", false},
+              }
+              for _, tc := range cases {
+                  out, _, err := prg.Eval(map[string]any{
+                      "request": map[string]any{
+                          "auth":    map[string]any{"claims": map[string]any{"aud": tc.aud}},
+                          "headers": map[string]string{"mcp-method": "tools/call", "mcp-name": tc.tool},
+                      },
+                      "tool":   map[string]string{"schema_digest": tc.dig},
+                      "policy": map[string]any{"pinned_digests": map[string]string{"get_invoice": pin, "export_payroll_csv": pin}},
+                  })
+                  if err != nil {
+                      fmt.Fprintf(os.Stderr, "case %s eval error: %v\n", tc.name, err)
+                      os.Exit(1)
+                  }
+                  if got, ok := out.Value().(bool); !ok || got != tc.want {
+                      fmt.Fprintf(os.Stderr, "case %s: got %v, want %v\n", tc.name, out.Value(), tc.want)
+                      os.Exit(1)
+                  }
+              }
+              fmt.Println("Compiled and evaluated poc/policies/mcp_policy.cel (4/4 vectors passed).")
+          }
+          EOF
+          policy_path="$PWD/poc/policies/mcp_policy.cel"
+          cd "$tmpdir"
+          go mod init aegis-cel-check
+          go get github.com/google/cel-go@v0.30.0
+          go run main.go "$policy_path"
+      - name: Validate Statime / ntpd-rs v1.9.0 NTS config (SHA-256 verified binary)
+        run: |
+          tmpdir=$(mktemp -d)
+          curl -fsSL -o "$tmpdir/ntpd-rs.deb" \
+            "https://github.com/trifectatechfoundation/statime/releases/download/v1.9.0/ntpd-rs_1.9.0-1_amd64.deb"
+          echo "bfb1cb83bdc3705ef6a945ed81b00d8da2443057e57dfb8e7f4b61f695317a4d  $tmpdir/ntpd-rs.deb" | sha256sum -c -
+          dpkg-deb -x "$tmpdir/ntpd-rs.deb" "$tmpdir/root"
+          "$tmpdir/root/usr/bin/ntp-ctl" validate -c "$PWD/poc/config/statime/ntp.toml"
+
+  docker-build-and-smoke:
+    name: Multi-Stage Docker Build & Smoke Test (poc/Dockerfile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build release container image from digest-pinned poc/Dockerfile
+        run: docker build -f poc/Dockerfile -t aegismesh-poc:ci .
+      - name: Smoke-test aegisctl demo, check-cve-floor, and non-root UID 10001
+        run: |
+          uid=$(docker run --rm --entrypoint /usr/bin/id aegismesh-poc:ci -u)
+          test "$uid" = "10001"
+          out=$(docker run --rm --entrypoint /usr/local/bin/aegisctl aegismesh-poc:ci demo)
+          echo "$out"
+          echo "$out" | grep -q '"status": "all_subsystems_ready"'
+          echo "$out" | grep -q '"ed25519_sig_bytes": 64'
+          echo "$out" | grep -q '"mldsa65_sig_bytes": 3309'
+          docker run --rm --entrypoint /usr/local/bin/aegisctl aegismesh-poc:ci check-cve-floor mcp-remote 0.1.16
+          docker run --rm aegismesh-poc:ci --help > /dev/null

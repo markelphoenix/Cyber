@@ -9,7 +9,7 @@ use aegis_camel::{
 use aegis_cbom::{CbomObservation, export_cyclonedx_1_7, normalize_and_score};
 use aegis_core::{
     ClockSync, ClockSyncProtocol, Digest, DigestAlgorithm, KillSwitchLevel, KillSwitchState,
-    decode_strict_base64, format_utc_rfc3339, now_epoch_s,
+    WebAuthnVerifierPolicy, decode_strict_base64, format_utc_rfc3339, now_epoch_s,
 };
 use aegis_ices::IcesEmailWorker;
 use aegis_mcpd::gateway::check_mcp_cve_floor_strict;
@@ -116,11 +116,26 @@ enum Commands {
         path: PathBuf,
         #[arg(long, default_value_t = 1_796_497_200)]
         now_epoch_s: i64,
+        /// Optional JSON file containing an enrolled `WebAuthnVerifierPolicy` (omitting fails closed).
+        #[arg(long)]
+        webauthn_policy: Option<PathBuf>,
     },
     /// Parse and inspect a raw RFC 5322 email file via the Rust ICES worker (`mail-parser 1.0.4`).
     ScanEmail { path: PathBuf },
     /// Check an installed package version against ADR 0006 MCP CVE version floors.
     CheckCveFloor { package: String, version: String },
+    /// Serve the air-gap-safe ADR 0007 Single-Box Web Console on loopback with persistent local state.
+    ServeUi {
+        /// Loopback listen address (`host:port`). Non-loopback binds require `--allow-non-loopback`.
+        #[arg(long, default_value = "127.0.0.1:8088")]
+        bind: String,
+        /// Directory for atomic fsynced `state.json`, `merkle.ndjson`, and `signer_keys.json`.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Explicitly permit binding the unauthenticated console outside loopback (`127.0.0.1`/`::1`).
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
+    },
     /// Run an offline self-check across CaMeL, Merkle dual PQC signing, and UX wizard.
     Demo,
 }
@@ -259,11 +274,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bundle = run_three_question_wizard(ind, cl, cm);
             println!("{}", serde_json::to_string_pretty(&bundle)?);
         }
-        Commands::ValidateRoe { path, now_epoch_s } => {
+        Commands::ValidateRoe {
+            path,
+            now_epoch_s,
+            webauthn_policy,
+        } => {
             let job: ValidationJob = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            let policy = match webauthn_policy {
+                Some(policy_path) => serde_json::from_str::<WebAuthnVerifierPolicy>(
+                    &std::fs::read_to_string(policy_path)?,
+                )?,
+                None => WebAuthnVerifierPolicy::default(),
+            };
+            let ctx = AdmissionContext {
+                webauthn_policy: policy,
+                ..AdmissionContext::default()
+            };
             let ks = KillSwitchState::new(now_epoch_s, 120)?;
-            let receipt =
-                admit_validation_job(&job, &ks, &AdmissionContext::default(), now_epoch_s, 1)?;
+            let receipt = admit_validation_job(&job, &ks, &ctx, now_epoch_s, 1)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -305,6 +333,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+        }
+        Commands::ServeUi {
+            bind,
+            state_dir,
+            allow_non_loopback,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(aegis_cli::web_ui::run_serve_ui(
+                &bind,
+                state_dir,
+                allow_non_loopback,
+            ))?;
         }
         Commands::Demo => {
             let mut tok = TicketPiiTokenizer::new();

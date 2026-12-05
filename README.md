@@ -68,7 +68,7 @@ poc/
     aegis-autonomy/       # Progressive autonomy, 24h OCSF replay, AOF detectors, virtual patches
     aegis-camel/          # Dual-LLM guard, compile-time Tainted<T>, anti-suppression invariant
     aegis-cbom/           # 5-feed CycloneDX 1.7 CBOM + Mosca engine (You Control vs Vendor Managed)
-    aegis-cli/            # `aegisctl` binary + cross-process/TCP E2E security tests
+    aegis-cli/            # `aegisctl` binary, ADR 0007 Single-Box Web UI (`serve-ui`), E2E tests
     aegis-core/           # <alg>:<hex> digests, zero-float JCS, L0-L4 kill switch, AdapterV1
     aegis-ices/           # API ICES worker (mail-parser 1.0.4, DKIMv2 ML-DSA-44)
     aegis-mcpd/           # Local stdio JSON-RPC broker + MCP 2026-07-28 HTTP policy gateway
@@ -92,7 +92,7 @@ tools/
   tco_calculator.py
 ```
 
-Total tracked deliverables: 62 files.
+Total tracked deliverables: 68 files.
 
 ## Quickstart: Track B Rust workspace (`poc/`)
 
@@ -105,6 +105,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --bins --locked
 cargo test --workspace --locked
 cargo run --locked --bin aegisctl -- demo
+cargo run --locked --bin aegisctl -- serve-ui --bind 127.0.0.1:8088 --state-dir .aegismesh-ui-state
 ```
 
 ## Quickstart: TCO calculator and tests

@@ -52,6 +52,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 ear = { version = "0.6.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
 fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
+getrandom = "0.4.3"
 hex = "0.4.3"
 hmac = "0.13.0"
 ipnet = { version = "2.12.3", features = ["serde"] }

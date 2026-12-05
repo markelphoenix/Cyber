@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AegisMesh v2 — Single-Box Security Console</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#0f172a"/>
+          <path d="M16 5L25 9V16C25 21.4 21.1 25.9 16 27.5C10.9 25.9 7 21.4 7 16V9L16 5Z" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round"/>
+          <path d="M12.2 16.2L14.8 18.8L20.1 13.4" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <div class="brand-title">AegisMesh <span class="brand-version">v2</span></div>
+          <div class="brand-subtitle">Single-Box Local Console</div>
+        </div>
+      </div>
+
+      <nav class="view-switcher" role="tablist" aria-label="Progressive Console Views">
+        <button class="tab-btn active" role="tab" id="tab-autopilot" aria-selected="true" aria-controls="view-autopilot" data-view="autopilot">
+          Autopilot
+        </button>
+        <button class="tab-btn" role="tab" id="tab-guided" aria-selected="false" aria-controls="view-guided" data-view="guided">
+          Guided Operator
+        </button>
+        <button class="tab-btn" role="tab" id="tab-secops" aria-selected="false" aria-controls="view-secops" data-view="secops">
+          SecOps Power
+        </button>
+      </nav>
+
+      <div class="topbar-meta">
+        <span class="pill pill-neutral" id="chip-airgap" title="Zero external CDN assets loaded">Air-Gap Local</span>
+        <span class="pill pill-ok" id="chip-chain">Audit Valid</span>
+      </div>
+    </div>
+  </header>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <main class="container">
+    <!-- ==================== 1. AUTOPILOT VIEW ==================== -->
+    <section id="view-autopilot" class="view-panel active" role="tabpanel" aria-labelledby="tab-autopilot">
+      <div class="hero-card">
+        <div class="gauge-wrap">
+          <svg class="ring-svg" viewBox="0 0 120 120" width="124" height="124" aria-hidden="true">
+            <circle class="ring-track" cx="60" cy="60" r="50"/>
+            <circle class="ring-fill" id="health-ring" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"/>
+          </svg>
+          <div class="gauge-center">
+            <span class="gauge-score" id="health-score">--</span>
+            <span class="gauge-caption">of 100</span>
+          </div>
+        </div>
+        <div class="hero-body">
+          <div class="hero-eyebrow">
+            <span class="pill pill-ok" id="health-label">Loading</span>
+            <span class="pill pill-accent" id="active-preset-pill">Preset</span>
+            <span class="pill pill-neutral" id="local-key-pill" title="Enrolls persistent local hardware-style demo keys inside state-dir and verifies every signature">Local Key Verification Active</span>
+          </div>
+          <h1 class="hero-title" id="health-plain-summary">Checking local defenses and tamper-evident records...</h1>
+          <p class="hero-status-line" id="autopilot-status-line"></p>
+          <div class="kpi-strip">
+            <div class="kpi-box">
+              <div class="kpi-val" id="kpi-enforced">0</div>
+              <div class="kpi-lbl">Active Protections</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-val" id="kpi-simulated">0</div>
+              <div class="kpi-lbl">Monitoring Only</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-val" id="kpi-audit-count">0</div>
+              <div class="kpi-lbl">Signed Audit Records</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-val" id="kpi-exceptions">0</div>
+              <div class="kpi-lbl">Timed Exceptions</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-two-wide">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Live Action Cards</h2>
+              <p class="muted">Reversible protections with 1-click Undo under 2 seconds. Nothing is silently dropped.</p>
+            </div>
+            <span class="pill pill-neutral" id="cards-count-badge">0 cards</span>
+          </div>
+          <div id="action-cards-list" class="stack-md"></div>
+        </div>
+
+        <div class="stack-lg">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Quantum-Safe Readiness</h2>
+                <p class="muted">Mosca timeline priority score — split by ownership.</p>
+              </div>
+              <span class="big-pct" id="cbom-pct">--%</span>
+            </div>
+            <div class="progress-bar-track" aria-hidden="true">
+              <div class="progress-bar-fill" id="cbom-pct-bar"></div>
+            </div>
+            <div class="split-metrics">
+              <div class="mini-panel">
+                <div class="mini-label">You Control</div>
+                <div class="mini-value" id="cbom-you-count">0</div>
+                <div class="mini-sub" id="cbom-you-act">0 need action now</div>
+              </div>
+              <div class="mini-panel">
+                <div class="mini-label">Vendor Managed</div>
+                <div class="mini-value" id="cbom-vendor-count">0</div>
+                <div class="mini-sub" id="cbom-vendor-act">0 waiting on vendor</div>
+              </div>
+            </div>
+            <p class="footnote" id="cbom-ephemeral-note"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Monthly Hard AI Spend Cap</h2>
+                <p class="muted">Automatic fallback ladder — critical alerts are never dropped or auto-closed.</p>
+              </div>
+              <span class="pill pill-accent" id="spend-tier-badge">Full Cascade</span>
+            </div>
+            <form id="spend-cap-form" class="stack-sm">
+              <div class="slider-row">
+                <label for="slider-cap">Monthly hard cap: <strong id="val-cap">$75</strong></label>
+                <input type="range" id="slider-cap" min="10" max="500" step="5" value="75">
+              </div>
+              <div class="slider-row">
+                <label for="slider-spent">Current month spend (simulate): <strong id="val-spent">$42</strong></label>
+                <input type="range" id="slider-spent" min="0" max="500" step="1" value="42">
+              </div>
+              <div class="slider-row">
+                <label for="slider-grace">Fast-model grace buffer: <strong id="val-grace">$10</strong></label>
+                <input type="range" id="slider-grace" min="0" max="50" step="5" value="10">
+              </div>
+              <div class="ladder" id="spend-ladder">
+                <div class="ladder-step" data-tier="FullCascade">
+                  <span class="step-dot"></span>
+                  <div><strong>1. Full Cascade (&lt; 80%)</strong><div class="step-desc">90% fast model + 10% strong model</div></div>
+                </div>
+                <div class="ladder-step" data-tier="WarningThresholdCascade">
+                  <span class="step-dot"></span>
+                  <div><strong>2. Budget Warning (80–99%)</strong><div class="step-desc">Notifies admin; keeps full analysis active</div></div>
+                </div>
+                <div class="ladder-step" data-tier="FastModelOnly">
+                  <span class="step-dot"></span>
+                  <div><strong>3. Fast Model Only (100% + grace)</strong><div class="step-desc">Disables expensive model during burst buffer</div></div>
+                </div>
+                <div class="ladder-step" data-tier="TierADeterministicOnly">
+                  <span class="step-dot"></span>
+                  <div><strong>4. Deterministic Rules Only (Hard Stop)</strong><div class="step-desc">Zero extra AI spend; queues critical alerts to responders</div></div>
+                </div>
+              </div>
+              <div class="row-between">
+                <span class="footnote" id="spend-util-note">Utilization: 0%</span>
+                <button type="submit" class="btn btn-primary">Save Spend Cap</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>3-Question Business Preset Wizard</h2>
+            <p class="muted">Configures safe defaults, backup lock protection, retention limits, and upgrade timelines automatically.</p>
+          </div>
+          <span class="pill pill-neutral" id="wizard-saved-badge">Persisted locally</span>
+        </div>
+        <form id="wizard-form" class="wizard-grid">
+          <div class="field">
+            <label for="wiz-industry">1. Which best describes your organization?</label>
+            <select id="wiz-industry">
+              <option value="remote_agency_baseline">Remote Agency / Baseline</option>
+              <option value="saas_startup">SaaS Startup</option>
+              <option value="healthcare_clinic">Healthcare / Clinic</option>
+              <option value="manufacturing_ot">Manufacturing / Industrial Plant</option>
+              <option value="public_issuer_eu_regulated">Public Issuer / EU Regulated</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wiz-cloud">2. Primary cloud email and workspace?</label>
+            <select id="wiz-cloud">
+              <option value="microsoft365">Microsoft 365</option>
+              <option value="google_workspace">Google Workspace</option>
+              <option value="hybrid_m365_and_google">Hybrid (Microsoft 365 + Google)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="wiz-comfort">3. How much automatic protection do you want?</label>
+            <select id="wiz-comfort">
+              <option value="observe_only">Observe Only (Alert me first)</option>
+              <option value="safe_autopilot">Safe Autopilot (Reversible auto-pause)</option>
+              <option value="strict">Strict (Two-person approval locks)</option>
+            </select>
+          </div>
+          <div class="field field-action">
+            <button type="submit" class="btn btn-primary">Apply &amp; Persist Preset</button>
+          </div>
+        </form>
+        <div class="preset-summary" id="wizard-bundle-summary"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. GUIDED OPERATOR VIEW ==================== -->
+    <section id="view-guided" class="view-panel" role="tabpanel" aria-labelledby="tab-guided" hidden>
+      <div class="status-banner" id="guided-status-banner"></div>
+
+      <div class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>24h OCSF v1.9.0 Replay Impact Preview</h2>
+              <p class="muted">Test a candidate rule over the trailing 24-hour buffer before Gate G2 promotion.</p>
+            </div>
+          </div>
+          <form id="replay-form" class="form-grid">
+            <div class="field">
+              <label for="replay-contains">Summary contains</label>
+              <input type="text" id="replay-contains" value="mutated sqli" placeholder="e.g. mutated sqli">
+            </div>
+            <div class="field">
+              <label for="replay-class">OCSF class_uid</label>
+              <select id="replay-class">
+                <option value="">All classes</option>
+                <option value="1001">1001 — File System</option>
+                <option value="1007">1007 — Process Activity</option>
+                <option value="3002">3002 — Authentication</option>
+                <option value="4001">4001 — Network Activity</option>
+                <option value="4002" selected>4002 — HTTP Activity</option>
+                <option value="4003">4003 — DNS Activity</option>
+                <option value="9001">9001 — MCP / A2A Activity</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="replay-http">Min HTTP status</label>
+              <input type="number" id="replay-http" min="100" max="599" value="400" placeholder="Optional">
+            </div>
+            <div class="field">
+              <label for="replay-tool">Tool name</label>
+              <input type="text" id="replay-tool" placeholder="e.g. export_payroll_csv">
+            </div>
+            <div class="field field-span">
+              <button type="submit" class="btn btn-primary">Run 24h Replay</button>
+            </div>
+          </form>
+          <div id="replay-output" class="result-panel"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Hostile AOF Behavioral Signals</h2>
+              <p class="muted">Real-time ADR 0004 §6 detector output over the loaded 24h OCSF ring buffer.</p>
+            </div>
+            <span class="pill pill-warn" id="aof-count-badge">0 signals</span>
+          </div>
+          <div id="aof-list" class="stack-sm"></div>
+        </div>
+      </div>
+
+      <div class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Live ICES Email Scanner (<code>aegis-ices</code>)</h2>
+              <p class="muted">Memory-safe RFC 5322 parser (<code>mail-parser 1.0.4</code>) with BEC, device-code, and DMARC grading.</p>
+            </div>
+          </div>
+          <div class="chip-row">
+            <button type="button" class="chip-btn" id="eml-preset-phish">Load BEC + Device-Code Phish</button>
+            <button type="button" class="chip-btn" id="eml-preset-clean">Load Clean Internal Email</button>
+          </div>
+          <form id="email-form" class="stack-sm">
+            <textarea id="email-raw" rows="8" spellcheck="false" aria-label="Raw RFC 5322 email"></textarea>
+            <button type="submit" class="btn btn-primary">Inspect Email</button>
+          </form>
+          <div id="email-output" class="result-panel"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>MCP Ecosystem CVE Floor Checker</h2>
+              <p class="muted">Fail-closed SemVer 2.0 check (incl. prereleases &amp; 2-part strings) per ADR 0006 §6.</p>
+            </div>
+          </div>
+          <div class="chip-row" id="cve-chips">
+            <button type="button" class="chip-btn" data-pkg="litellm" data-ver="1.82.8">litellm 1.82.8</button>
+            <button type="button" class="chip-btn" data-pkg="litellm" data-ver="1.84.0-rc1">litellm 1.84.0-rc1</button>
+            <button type="button" class="chip-btn" data-pkg="litellm" data-ver="1.84.0">litellm 1.84.0</button>
+            <button type="button" class="chip-btn" data-pkg="mcp-remote" data-ver="0.1.15">mcp-remote 0.1.15</button>
+            <button type="button" class="chip-btn" data-pkg="@modelcontextprotocol/inspector" data-ver="0.16.5">inspector 0.16.5</button>
+            <button type="button" class="chip-btn" data-pkg="litellm" data-ver="bad-ver">unparseable</button>
+          </div>
+          <form id="cve-form" class="form-grid">
+            <div class="field">
+              <label for="cve-pkg">Package</label>
+              <input type="text" id="cve-pkg" value="litellm" placeholder="e.g. mcp-remote">
+            </div>
+            <div class="field">
+              <label for="cve-ver">Installed Version</label>
+              <input type="text" id="cve-ver" value="1.82.8" placeholder="e.g. 0.1.16">
+            </div>
+            <div class="field field-span">
+              <button type="submit" class="btn btn-primary">Check CVE Floor</button>
+            </div>
+          </form>
+          <div id="cve-output" class="result-panel"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. SECOPS POWER VIEW ==================== -->
+    <section id="view-secops" class="view-panel" role="tabpanel" aria-labelledby="tab-secops" hidden>
+      <div class="status-banner mono-banner" id="secops-status-banner"></div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Merkle Flight Recorder (RFC 8785 JCS + RFC 9162 + Dual PQC)</h2>
+            <p class="muted">Append-only dual-signed <code>Ed25519</code> (64 B) + <code>FIPS 204 ML-DSA-65</code> (3,309 B) log persisted in <code>merkle.ndjson</code>.</p>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-secondary" id="btn-refresh-merkle">Refresh</button>
+            <button type="button" class="btn btn-primary" id="btn-verify-merkle">Verify Full Chain &amp; Proofs</button>
+          </div>
+        </div>
+        <div class="mono-meta" id="merkle-meta"></div>
+        <div id="merkle-verify-result" class="result-panel" hidden></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Entry ID</th>
+                <th>UTC Timestamp</th>
+                <th>Subject</th>
+                <th>Method / Tool</th>
+                <th>Decision</th>
+                <th>Sigs</th>
+                <th>Leaf Digest</th>
+              </tr>
+            </thead>
+            <tbody id="merkle-tbody"></tbody>
+          </table>
+        </div>
+        <details class="json-drawer" id="merkle-json-drawer">
+          <summary>Inspect selected entry raw JSON</summary>
+          <pre id="merkle-entry-json" class="code-box">Click any row above to inspect its full Draft 2020-12 signed JSON record.</pre>
+        </details>
+      </div>
+
+      <div class="grid-two">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2><code>CycloneDX 1.7</code> CBOM &amp; Mosca Inventory</h2>
+              <p class="muted">5-feed normalized observations (<code>X + Y - Z</code> vs. ephemeral <code>Y - Z</code>).</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-preview-cbom">Preview JSON</button>
+              <a class="btn btn-primary" href="/api/cbom/cyclonedx?download=1">Download JSON</a>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Asset</th>
+                  <th>Feed</th>
+                  <th>Algorithm</th>
+                  <th>Owner</th>
+                  <th>Margin (yr)</th>
+                  <th>Bucket</th>
+                </tr>
+              </thead>
+              <tbody id="cbom-tbody"></tbody>
+            </table>
+          </div>
+          <pre id="cbom-json-preview" class="code-box" hidden></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2><code>ValidationJob</code> ROE Admission Tester</h2>
+              <p class="muted">Fail-closed ADR 0004 gate with Purdue <code>L0–L2</code> hard deny, SSRF/IMDS/NAT64 firewall, fork guard, and real ES256 WebAuthn L3 quorum.</p>
+            </div>
+          </div>
+          <div class="chip-row" id="roe-presets">
+            <button type="button" class="chip-btn" data-roe="valid_dev">Valid Dev (Admit)</button>
+            <button type="button" class="chip-btn" data-roe="ot_deny">Purdue L0–L2 / OT</button>
+            <button type="button" class="chip-btn" data-roe="imds_deny">IMDS 169.254.169.254</button>
+            <button type="button" class="chip-btn" data-roe="nat64_deny">NAT64 64:ff9b::</button>
+            <button type="button" class="chip-btn" data-roe="scopeweaver">scopeweaver v0.9.6</button>
+            <button type="button" class="chip-btn" data-roe="prod_quorum">Prod 1/2 Quorum</button>
+            <button type="button" class="chip-btn" data-roe="tampered_sig">Tampered WebAuthn</button>
+          </div>
+          <form id="roe-form" class="form-grid">
+            <div class="field">
+              <label for="roe-adapter">Engine adapter</label>
+              <input type="text" id="roe-adapter" value="atomic-red-team/v1">
+            </div>
+            <div class="field">
+              <label for="roe-cidr">Target CIDR</label>
+              <input type="text" id="roe-cidr" value="10.42.16.0/24">
+            </div>
+            <div class="field">
+              <label for="roe-ring">Asset ring</label>
+              <select id="roe-ring">
+                <option value="dev">dev</option>
+                <option value="canary-5%">canary-5%</option>
+                <option value="corp">corp</option>
+                <option value="prod">prod</option>
+                <option value="ot-critical">ot-critical (Purdue L0–L2)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="roe-mode">Mode</label>
+              <select id="roe-mode">
+                <option value="fix_and_prove">fix_and_prove</option>
+                <option value="read_only_probe">read_only_probe</option>
+                <option value="blind_scoring">blind_scoring</option>
+                <option value="active_exploit">active_exploit</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="roe-approvers">Signed WebAuthn approvers</label>
+              <select id="roe-approvers">
+                <option value="0">0 (none)</option>
+                <option value="1" selected>1 (primary ES256 key)</option>
+                <option value="2">2 (primary + deputy ES256)</option>
+              </select>
+            </div>
+            <div class="field checkbox-stack">
+              <label class="check-label"><input type="checkbox" id="roe-l0-l2" checked> Hard-deny L0–L2 intact</label>
+              <label class="check-label"><input type="checkbox" id="roe-tamper"> Tamper signature byte</label>
+              <label class="check-label"><input type="checkbox" id="roe-byo-agpl"> Allow single-tenant BYO AGPL</label>
+            </div>
+            <div class="field field-span">
+              <button type="submit" class="btn btn-primary">Test ROE Admission</button>
+            </div>
+          </form>
+          <div id="roe-output" class="result-panel"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Raw <code>OCSF v1.9.0</code> Event Table</h2>
+            <p class="muted">Normalized 24h ring buffer (<code>poc/data/sample_ocsf_24h.ndjson</code>).</p>
+          </div>
+          <div class="filter-inline">
+            <input type="text" id="ocsf-filter-text" placeholder="Filter summary, IP, asset, JA4..." aria-label="Filter OCSF events">
+            <select id="ocsf-filter-class" aria-label="Filter OCSF class">
+              <option value="">All classes</option>
+              <option value="1001">1001</option>
+              <option value="1007">1007</option>
+              <option value="3002">3002</option>
+              <option value="4001">4001</option>
+              <option value="4002">4002</option>
+              <option value="4003">4003</option>
+              <option value="9001">9001</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Event UID</th>
+                <th>Class</th>
+                <th>Severity</th>
+                <th>Asset</th>
+                <th>Source IP</th>
+                <th>Action</th>
+                <th>HTTP / Tool</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="ocsf-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>AegisMesh v2 Track B — Apache-2.0 Rust Core (<code>#![forbid(unsafe_code)]</code>) · Zero external CDNs · Pure-Rust POC crypto (see ADR 0009 for FIPS 140-3 AWS-LC profile)</span>
+  </footer>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

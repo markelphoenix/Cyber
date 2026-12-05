@@ -25,11 +25,13 @@ aegis-recorder.workspace = true
 aegis-tee.workspace = true
 aegis-ux.workspace = true
 aegis-validation.workspace = true
-clap.workspace = true
-serde_json.workspace = true
-
-[dev-dependencies]
 axum.workspace = true
 base64.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 p256.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

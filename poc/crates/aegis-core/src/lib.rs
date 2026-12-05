@@ -2,16 +2,38 @@
 //! Shared core primitives for AegisMesh v2 Track B (ADRs 0001-0010).
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL_NO_PAD,
+};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use hmac::{Hmac, KeyInit, Mac};
+use p256::ecdsa::signature::Verifier as P256Verifier;
+use p256::ecdsa::{
+    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
 use sha3::Sha3_256;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+/// Constant-time byte-slice comparison (avoids early-exit timing side channels on equal-length tags/hashes).
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 /// Returns current Unix timestamp in whole UTC seconds using only `std::time`.
 pub fn now_epoch_s() -> i64 {
@@ -77,6 +99,8 @@ pub enum CoreError {
         "insufficient WebAuthn L3 (BE=0, BS=0, UV=true) quorum: required {required}, valid distinct {got}"
     )]
     InsufficientQuorum { required: usize, got: usize },
+    #[error("invalid WebAuthn L3 assertion: {0}")]
+    InvalidWebAuthnAssertion(String),
     #[error("prohibited KMS DEK wrapping algorithm: {0} (ADR 0008 forbids RSA-OAEP BYOK/HYOK)")]
     ProhibitedKmsWrap(String),
     #[error("unsafe Kopia WORM configuration: {0}")]
@@ -402,7 +426,186 @@ impl PurdueLevel {
     }
 }
 
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: User Present (`UP`).
+pub const WEBAUTHN_FLAG_UP: u8 = 0x01;
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: User Verified (`UV`).
+pub const WEBAUTHN_FLAG_UV: u8 = 0x04;
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: Backup Eligibility (`BE`). Must be `0` for hardware-bound keys.
+pub const WEBAUTHN_FLAG_BE: u8 = 0x08;
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: Backup State (`BS`). Must be `0` for non-synced keys.
+pub const WEBAUTHN_FLAG_BS: u8 = 0x10;
+/// Canonical WebAuthn Level 3 hardware-bound flag byte (`UP=1, UV=1, BE=0, BS=0`).
+pub const WEBAUTHN_FLAGS_L3_HARDWARE: u8 = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+
+/// Computes the canonical unpadded base64url WebAuthn challenge bound to a self-describing `action_hash`.
+///
+/// Encodes `action_hash.as_prefixed_string()` (e.g. `sha256:<hex>`) so the digest algorithm prefix
+/// is cryptographically bound into `clientDataJSON.challenge` (prevents cross-algorithm confusion).
+pub fn webauthn_challenge_b64url(action_hash: &Digest) -> String {
+    BASE64_URL_NO_PAD.encode(action_hash.as_prefixed_string().as_bytes())
+}
+
+/// Enrolled WebAuthn L3 public credential key (`COSE alg -7` ES256 P-256 or `COSE alg -8` Ed25519).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "alg", rename_all = "UPPERCASE")]
+pub enum WebAuthnPublicKey {
+    /// NIST P-256 uncompressed 65-byte SEC1 public key (`0x04 || x || y`), RFC 4648 padded base64.
+    Es256 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+        public_key_b64: String,
+    },
+    /// Ed25519 32-byte public key, RFC 4648 padded base64.
+    Ed25519 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+        public_key_b64: String,
+    },
+}
+
+impl WebAuthnPublicKey {
+    pub fn from_p256_verifying_key(vk: &P256VerifyingKey, credential_id: Option<String>) -> Self {
+        let ep = vk.to_sec1_point(false);
+        Self::Es256 {
+            credential_id,
+            public_key_b64: BASE64_STD.encode(ep.as_bytes()),
+        }
+    }
+
+    pub fn from_ed25519_verifying_key(
+        vk: &Ed25519VerifyingKey,
+        credential_id: Option<String>,
+    ) -> Self {
+        Self::Ed25519 {
+            credential_id,
+            public_key_b64: BASE64_STD.encode(vk.to_bytes()),
+        }
+    }
+
+    pub fn credential_id(&self) -> Option<&str> {
+        match self {
+            Self::Es256 { credential_id, .. } | Self::Ed25519 { credential_id, .. } => {
+                credential_id.as_deref()
+            }
+        }
+    }
+}
+
+/// Relying-party WebAuthn Level 3 cryptographic verification policy with enrolled approver keys.
+///
+/// Default is empty (fail-closed: zero assertions accepted until `rp_id`, `expected_origin`,
+/// and enrolled keys are explicitly configured).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnVerifierPolicy {
+    pub rp_id: String,
+    pub expected_origin: String,
+    /// Map of normalized `approver_id` (trimmed ASCII lowercase) to enrolled hardware keys
+    /// (supports multiple keys per approver for ADR 0007 §8 primary + offline backup passkeys).
+    pub enrolled_keys: BTreeMap<String, Vec<WebAuthnPublicKey>>,
+}
+
+impl WebAuthnVerifierPolicy {
+    pub fn new(rp_id: impl Into<String>, expected_origin: impl Into<String>) -> Self {
+        Self {
+            rp_id: rp_id.into(),
+            expected_origin: expected_origin.into(),
+            enrolled_keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn enroll(&mut self, approver_id: &str, key: WebAuthnPublicKey) {
+        let normalized = approver_id.trim().to_ascii_lowercase();
+        self.enrolled_keys.entry(normalized).or_default().push(key);
+    }
+}
+
+fn validate_webauthn_rp_and_origin(rp_id: &str, origin: &str) -> Result<(), CoreError> {
+    if rp_id.is_empty()
+        || rp_id.starts_with('.')
+        || rp_id.ends_with('.')
+        || rp_id.contains("..")
+        || !rp_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return Err(CoreError::InvalidWebAuthnAssertion(
+            "invalid WebAuthn rp_id".to_string(),
+        ));
+    }
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return Err(CoreError::InvalidWebAuthnAssertion(
+            "origin must use https:// scheme".to_string(),
+        ));
+    };
+    if authority.is_empty()
+        || authority.chars().any(char::is_whitespace)
+        || authority.contains(['/', '?', '#', '@'])
+    {
+        return Err(CoreError::InvalidWebAuthnAssertion(
+            "origin must be a strict https://<host>[:<port>] authority".to_string(),
+        ));
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            let port: u16 = port_str.parse().map_err(|_| {
+                CoreError::InvalidWebAuthnAssertion("invalid port in origin".to_string())
+            })?;
+            if port == 0 {
+                return Err(CoreError::InvalidWebAuthnAssertion(
+                    "origin port must be non-zero".to_string(),
+                ));
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.is_empty() {
+        return Err(CoreError::InvalidWebAuthnAssertion(
+            "origin host must not be empty".to_string(),
+        ));
+    }
+    let host_matches_rp = host == rp_id || host.ends_with(&format!(".{rp_id}"));
+    if !host_matches_rp {
+        return Err(CoreError::InvalidWebAuthnAssertion(format!(
+            "origin host `{host}` is not valid for rp_id `{rp_id}`"
+        )));
+    }
+    Ok(())
+}
+
+fn build_webauthn_auth_data_and_client_json(
+    rp_id: &str,
+    origin: &str,
+    action_hash: &Digest,
+    flags: u8,
+    sign_count: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let rp_hash = Sha256::digest(rp_id.as_bytes());
+    let mut auth_data = Vec::with_capacity(37);
+    auth_data.extend_from_slice(&rp_hash);
+    auth_data.push(flags);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+    let challenge = webauthn_challenge_b64url(action_hash);
+    let client_data_json = serde_json::to_vec(&serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": challenge,
+        "origin": origin,
+        "crossOrigin": false,
+    }))
+    .expect("serializing static WebAuthn clientDataJSON cannot fail");
+
+    let client_hash = Sha256::digest(&client_data_json);
+    let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+    signed_payload.extend_from_slice(&auth_data);
+    signed_payload.extend_from_slice(&client_hash);
+    (auth_data, client_data_json, signed_payload)
+}
+
 /// Transaction-bound WebAuthn Level 3 (`BE=0, BS=0, UV=true`) assertion (ADR 0004 / ADR 0010).
+///
+/// Carries raw `authenticatorData`, raw `clientDataJSON`, and the authenticator signature over
+/// `authenticatorData || SHA-256(clientDataJSON)` per W3C WebAuthn §7.2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAuthnAssertion {
     pub approver_id: String,
@@ -412,37 +615,335 @@ pub struct WebAuthnAssertion {
     pub origin: String,
     pub target: String,
     pub action_hash: Digest,
+    /// Raw W3C WebAuthn `authenticatorData` (`>= 37` bytes), RFC 4648 padded base64.
+    pub authenticator_data_b64: String,
+    /// Raw W3C WebAuthn `clientDataJSON` UTF-8 bytes, RFC 4648 padded base64.
+    pub client_data_json_b64: String,
+    /// Authenticator signature over `authenticatorData || SHA-256(clientDataJSON)`, RFC 4648 padded base64
+    /// (ASN.1 DER ECDSA for `ES256` / 64-byte raw signature for `Ed25519`).
     pub signature_b64: String,
+    /// Optional enrolled credential identifier selecting among an approver's keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 impl WebAuthnAssertion {
-    pub fn is_valid_for(&self, expected_action_hash: &Digest) -> bool {
-        let valid_origin = self
-            .origin
-            .strip_prefix("https://")
-            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
-            && !self.origin.chars().any(char::is_whitespace);
-        !self.approver_id.trim().is_empty()
-            && !self.backup_eligible
-            && !self.backup_state
-            && self.user_verified
-            && valid_origin
-            && !self.target.trim().is_empty()
-            && &self.action_hash == expected_action_hash
-            && decode_strict_base64(&self.signature_b64).is_ok()
+    /// Signs a W3C WebAuthn assertion using NIST P-256 (`ES256`, ASN.1 DER signature).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_es256(
+        approver_id: impl Into<String>,
+        target: impl Into<String>,
+        rp_id: &str,
+        origin: impl Into<String>,
+        action_hash: Digest,
+        flags: u8,
+        sign_count: u32,
+        credential_id: Option<String>,
+        signing_key: &P256SigningKey,
+    ) -> Self {
+        let origin_s = origin.into();
+        let (auth_data, client_data_json, signed_payload) =
+            build_webauthn_auth_data_and_client_json(
+                rp_id,
+                &origin_s,
+                &action_hash,
+                flags,
+                sign_count,
+            );
+        let sig: P256Signature = signing_key.sign(&signed_payload);
+        let der = sig.to_der();
+        Self {
+            approver_id: approver_id.into(),
+            backup_eligible: (flags & WEBAUTHN_FLAG_BE) != 0,
+            backup_state: (flags & WEBAUTHN_FLAG_BS) != 0,
+            user_verified: (flags & WEBAUTHN_FLAG_UV) != 0,
+            origin: origin_s,
+            target: target.into(),
+            action_hash,
+            authenticator_data_b64: BASE64_STD.encode(auth_data),
+            client_data_json_b64: BASE64_STD.encode(client_data_json),
+            signature_b64: BASE64_STD.encode(der.as_bytes()),
+            credential_id,
+        }
+    }
+
+    /// Signs a W3C WebAuthn assertion using `Ed25519` (`COSE alg -8`, 64-byte raw signature).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_ed25519(
+        approver_id: impl Into<String>,
+        target: impl Into<String>,
+        rp_id: &str,
+        origin: impl Into<String>,
+        action_hash: Digest,
+        flags: u8,
+        sign_count: u32,
+        credential_id: Option<String>,
+        signing_key: &Ed25519SigningKey,
+    ) -> Self {
+        let origin_s = origin.into();
+        let (auth_data, client_data_json, signed_payload) =
+            build_webauthn_auth_data_and_client_json(
+                rp_id,
+                &origin_s,
+                &action_hash,
+                flags,
+                sign_count,
+            );
+        let sig: Ed25519Signature = signing_key.sign(&signed_payload);
+        Self {
+            approver_id: approver_id.into(),
+            backup_eligible: (flags & WEBAUTHN_FLAG_BE) != 0,
+            backup_state: (flags & WEBAUTHN_FLAG_BS) != 0,
+            user_verified: (flags & WEBAUTHN_FLAG_UV) != 0,
+            origin: origin_s,
+            target: target.into(),
+            action_hash,
+            authenticator_data_b64: BASE64_STD.encode(auth_data),
+            client_data_json_b64: BASE64_STD.encode(client_data_json),
+            signature_b64: BASE64_STD.encode(sig.to_bytes()),
+            credential_id,
+        }
+    }
+
+    /// Cryptographically verifies this WebAuthn Level 3 assertion against an enrolled public key
+    /// (`ES256` P-256 ASN.1 DER or strict `Ed25519`) over `authenticatorData || SHA-256(clientDataJSON)`.
+    ///
+    /// Returns the verified big-endian `signCount` from `authenticatorData[33..37]`.
+    pub fn verify_with_key(
+        &self,
+        expected_action_hash: &Digest,
+        rp_id: &str,
+        expected_origin: &str,
+        key: &WebAuthnPublicKey,
+    ) -> Result<u32, CoreError> {
+        validate_webauthn_rp_and_origin(rp_id, expected_origin)?;
+        if self.approver_id.trim().is_empty() {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "approver_id must not be empty".to_string(),
+            ));
+        }
+        if self.target.trim().is_empty() {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "target must not be empty".to_string(),
+            ));
+        }
+        if self.backup_eligible || self.backup_state || !self.user_verified {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "assertion metadata must enforce BE=0, BS=0, UV=true".to_string(),
+            ));
+        }
+        if self.origin != expected_origin {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "assertion origin mismatch".to_string(),
+            ));
+        }
+        if &self.action_hash != expected_action_hash {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "assertion action_hash mismatch".to_string(),
+            ));
+        }
+
+        // 1. Validate authenticatorData (>= 37 bytes: rpIdHash[32] || flags[1] || signCount[4]).
+        let auth_data = decode_strict_base64(&self.authenticator_data_b64).map_err(|e| {
+            CoreError::InvalidWebAuthnAssertion(format!("invalid authenticator_data_b64: {e}"))
+        })?;
+        if auth_data.len() < 37 {
+            return Err(CoreError::InvalidWebAuthnAssertion(format!(
+                "authenticatorData too short: {} < 37 bytes",
+                auth_data.len()
+            )));
+        }
+        let expected_rp_hash = Sha256::digest(rp_id.as_bytes());
+        if !constant_time_eq_bytes(&auth_data[..32], &expected_rp_hash) {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "authenticatorData rpIdHash mismatch".to_string(),
+            ));
+        }
+        let flags = auth_data[32];
+        if (flags & WEBAUTHN_FLAG_UP) == 0 {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "authenticatorData UP flag is not set".to_string(),
+            ));
+        }
+        if (flags & WEBAUTHN_FLAG_UV) == 0 {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "authenticatorData UV flag is not set (UV=true required)".to_string(),
+            ));
+        }
+        if (flags & WEBAUTHN_FLAG_BE) != 0 {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "authenticatorData BE flag is set (BE=0 hardware-bound key required)".to_string(),
+            ));
+        }
+        if (flags & WEBAUTHN_FLAG_BS) != 0 {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "authenticatorData BS flag is set (BS=0 non-synced key required)".to_string(),
+            ));
+        }
+        let sign_count =
+            u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+
+        // 2. Validate raw clientDataJSON UTF-8 payload (type, origin, crossOrigin, challenge).
+        let client_data_raw = decode_strict_base64(&self.client_data_json_b64).map_err(|e| {
+            CoreError::InvalidWebAuthnAssertion(format!("invalid client_data_json_b64: {e}"))
+        })?;
+        let client_data_str = std::str::from_utf8(&client_data_raw).map_err(|_| {
+            CoreError::InvalidWebAuthnAssertion("clientDataJSON is not valid UTF-8".to_string())
+        })?;
+        let client_data: Value = serde_json::from_str(client_data_str).map_err(|_| {
+            CoreError::InvalidWebAuthnAssertion("clientDataJSON is not valid JSON".to_string())
+        })?;
+        let cd_obj = client_data.as_object().ok_or_else(|| {
+            CoreError::InvalidWebAuthnAssertion("clientDataJSON must be a JSON object".to_string())
+        })?;
+        if cd_obj.get("type").and_then(Value::as_str) != Some("webauthn.get") {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "clientDataJSON.type must equal \"webauthn.get\"".to_string(),
+            ));
+        }
+        if cd_obj.get("origin").and_then(Value::as_str) != Some(expected_origin) {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "clientDataJSON.origin mismatch".to_string(),
+            ));
+        }
+        if let Some(cross_origin) = cd_obj.get("crossOrigin")
+            && cross_origin != &Value::Bool(false)
+        {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "clientDataJSON.crossOrigin must be false or absent".to_string(),
+            ));
+        }
+        let challenge = cd_obj
+            .get("challenge")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::InvalidWebAuthnAssertion("missing clientDataJSON.challenge".to_string())
+            })?;
+        let expected_challenge = webauthn_challenge_b64url(expected_action_hash);
+        if !constant_time_eq_bytes(challenge.as_bytes(), expected_challenge.as_bytes()) {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "clientDataJSON.challenge does not match action_hash".to_string(),
+            ));
+        }
+
+        // 3. Verify cryptographic signature over authenticatorData || SHA-256(clientDataJSON).
+        let client_data_hash = Sha256::digest(&client_data_raw);
+        let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+        signed_payload.extend_from_slice(&auth_data);
+        signed_payload.extend_from_slice(&client_data_hash);
+
+        let sig_bytes = decode_strict_base64(&self.signature_b64).map_err(|e| {
+            CoreError::InvalidWebAuthnAssertion(format!("invalid signature_b64: {e}"))
+        })?;
+        match key {
+            WebAuthnPublicKey::Es256 { public_key_b64, .. } => {
+                let pk_bytes = decode_strict_base64(public_key_b64).map_err(|e| {
+                    CoreError::InvalidWebAuthnAssertion(format!("invalid ES256 public key: {e}"))
+                })?;
+                if pk_bytes.len() != 65 || pk_bytes[0] != 0x04 {
+                    return Err(CoreError::InvalidWebAuthnAssertion(
+                        "ES256 public key must be 65-byte uncompressed SEC1".to_string(),
+                    ));
+                }
+                let vk = P256VerifyingKey::from_sec1_bytes(&pk_bytes).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion("invalid P-256 curve point".to_string())
+                })?;
+                let sig = P256Signature::from_der(&sig_bytes).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion(
+                        "invalid ASN.1 DER ES256 WebAuthn signature".to_string(),
+                    )
+                })?;
+                vk.verify(&signed_payload, &sig).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion(
+                        "ES256 WebAuthn signature verification failed".to_string(),
+                    )
+                })?;
+            }
+            WebAuthnPublicKey::Ed25519 { public_key_b64, .. } => {
+                let pk_bytes = decode_strict_base64(public_key_b64).map_err(|e| {
+                    CoreError::InvalidWebAuthnAssertion(format!("invalid Ed25519 public key: {e}"))
+                })?;
+                let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion(
+                        "Ed25519 public key must be 32 bytes".to_string(),
+                    )
+                })?;
+                let vk = Ed25519VerifyingKey::from_bytes(&pk_arr).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion("invalid Ed25519 public key".to_string())
+                })?;
+                let sig = Ed25519Signature::from_slice(&sig_bytes).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion(
+                        "Ed25519 WebAuthn signature must be 64 bytes".to_string(),
+                    )
+                })?;
+                vk.verify_strict(&signed_payload, &sig).map_err(|_| {
+                    CoreError::InvalidWebAuthnAssertion(
+                        "Ed25519 WebAuthn signature verification failed".to_string(),
+                    )
+                })?;
+            }
+        }
+
+        Ok(sign_count)
+    }
+
+    /// Cryptographically verifies this assertion against an approver's enrolled credential(s) in `policy`.
+    pub fn verify_with_policy(
+        &self,
+        expected_action_hash: &Digest,
+        policy: &WebAuthnVerifierPolicy,
+    ) -> Result<u32, CoreError> {
+        let normalized = self.approver_id.trim().to_ascii_lowercase();
+        let keys = policy.enrolled_keys.get(&normalized).ok_or_else(|| {
+            CoreError::InvalidWebAuthnAssertion(format!(
+                "no enrolled WebAuthn key for approver `{}`",
+                self.approver_id.trim()
+            ))
+        })?;
+        let mut candidates: Vec<&WebAuthnPublicKey> = match self.credential_id.as_deref() {
+            Some(cid) => keys
+                .iter()
+                .filter(|k| k.credential_id() == Some(cid))
+                .collect(),
+            None => keys.iter().collect(),
+        };
+        if candidates.is_empty() {
+            return Err(CoreError::InvalidWebAuthnAssertion(
+                "no matching enrolled credential_id for approver".to_string(),
+            ));
+        }
+        let mut last_err = CoreError::InvalidWebAuthnAssertion("no enrolled keys".to_string());
+        for key in candidates.drain(..) {
+            match self.verify_with_key(
+                expected_action_hash,
+                &policy.rp_id,
+                &policy.expected_origin,
+                key,
+            ) {
+                Ok(sign_count) => return Ok(sign_count),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
     }
 }
 
-/// Verifies `>= required` distinct approvers signed `expected_action_hash` with `BE=0, BS=0, UV=true`.
+/// Cryptographically verifies `>= required` distinct enrolled approvers signed `expected_action_hash`
+/// with hardware-bound WebAuthn L3 (`UP=1, UV=1, BE=0, BS=0`).
+///
 /// Normalizes `approver_id` via trim + ASCII lowercase so `"alice"` and `" Alice "` cannot spoof quorum.
 pub fn verify_webauthn_quorum(
     assertions: &[WebAuthnAssertion],
     expected_action_hash: &Digest,
     required: usize,
+    policy: &WebAuthnVerifierPolicy,
 ) -> Result<usize, CoreError> {
     let mut distinct = BTreeSet::new();
     for assertion in assertions {
-        if assertion.is_valid_for(expected_action_hash) {
+        if assertion
+            .verify_with_policy(expected_action_hash, policy)
+            .is_ok()
+        {
             distinct.insert(assertion.approver_id.trim().to_ascii_lowercase());
         }
     }
@@ -551,13 +1052,14 @@ impl KillSwitchState {
         self.l3_tenant_epoch
     }
 
-    /// Clears L3 tenant halt only after verifying a dual-party WebAuthn L3 (`BE=0`) quorum.
+    /// Clears L3 tenant halt only after cryptographically verifying a dual-party WebAuthn L3 (`BE=0`) quorum.
     pub fn recover_tenant_halt_l3(
         &mut self,
         assertions: &[WebAuthnAssertion],
         recovery_action_hash: &Digest,
+        policy: &WebAuthnVerifierPolicy,
     ) -> Result<(), CoreError> {
-        verify_webauthn_quorum(assertions, recovery_action_hash, 2)?;
+        verify_webauthn_quorum(assertions, recovery_action_hash, 2, policy)?;
         self.l3_halted = false;
         Ok(())
     }
@@ -1081,45 +1583,96 @@ mod tests {
             KillSwitchLevel::L3
         );
         let action_hash = Digest::compute(DigestAlgorithm::Sha256, b"recover-l3-epoch-2");
-        let a1 = WebAuthnAssertion {
-            approver_id: "alice".to_string(),
-            backup_eligible: false,
-            backup_state: false,
-            user_verified: true,
-            origin: "https://console.acme.internal".to_string(),
-            target: "tenant-acme-prod".to_string(),
-            action_hash: action_hash.clone(),
-            signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".to_string(),
-        };
+        let rp_id = "console.acme.internal";
+        let origin = "https://console.acme.internal";
+        let alice_sk = P256SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
+        let bob_sk = Ed25519SigningKey::from_bytes(&[0x22u8; 32]);
+        let mut wa_policy = WebAuthnVerifierPolicy::new(rp_id, origin);
+        wa_policy.enroll(
+            "alice",
+            WebAuthnPublicKey::from_p256_verifying_key(
+                alice_sk.verifying_key(),
+                Some("yk-alice-1".into()),
+            ),
+        );
+        wa_policy.enroll(
+            "bob",
+            WebAuthnPublicKey::from_ed25519_verifying_key(
+                &bob_sk.verifying_key(),
+                Some("yk-bob-1".into()),
+            ),
+        );
+
+        let a1 = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme-prod",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            7,
+            Some("yk-alice-1".into()),
+            &alice_sk,
+        );
+        // Empty policy fails closed
+        assert!(
+            ks.recover_tenant_halt_l3(
+                std::slice::from_ref(&a1),
+                &action_hash,
+                &WebAuthnVerifierPolicy::default()
+            )
+            .is_err()
+        );
         // Duplicate same approver (including whitespace/case variants) rejected
         assert!(
-            ks.recover_tenant_halt_l3(&[a1.clone(), a1.clone()], &action_hash)
+            ks.recover_tenant_halt_l3(&[a1.clone(), a1.clone()], &action_hash, &wa_policy)
                 .is_err()
         );
         let mut a1_spoof = a1.clone();
         a1_spoof.approver_id = " Alice ".to_string();
         assert!(
-            ks.recover_tenant_halt_l3(&[a1.clone(), a1_spoof], &action_hash)
+            ks.recover_tenant_halt_l3(&[a1.clone(), a1_spoof], &action_hash, &wa_policy)
                 .is_err()
         );
-        // Invalid HTTPS origin (empty host or whitespace) rejected
-        let mut bad_origin = a1.clone();
-        bad_origin.approver_id = "carol".to_string();
-        bad_origin.origin = "https://".to_string();
-        assert!(!bad_origin.is_valid_for(&action_hash));
-        bad_origin.origin = "https://console.acme.internal evil".to_string();
-        assert!(!bad_origin.is_valid_for(&action_hash));
-        // Second approver with BE=1 rejected
-        let mut a2 = a1.clone();
-        a2.approver_id = "bob".to_string();
-        a2.backup_eligible = true;
+        // Invalid HTTPS origin (empty host, whitespace, suffix spoof) rejected
+        let bad_origin_policy = WebAuthnVerifierPolicy::new(rp_id, "https://");
         assert!(
-            ks.recover_tenant_halt_l3(&[a1.clone(), a2.clone()], &action_hash)
+            a1.verify_with_policy(&action_hash, &bad_origin_policy)
                 .is_err()
         );
-        // Valid BE=0 second approver clears halt, stale epoch 1 still rejected!
-        a2.backup_eligible = false;
-        ks.recover_tenant_halt_l3(&[a1, a2], &action_hash)
+        let bad_ws_policy =
+            WebAuthnVerifierPolicy::new(rp_id, "https://console.acme.internal evil");
+        assert!(a1.verify_with_policy(&action_hash, &bad_ws_policy).is_err());
+        // Second approver signed with BE=1 in authenticatorData rejected (even if struct bool forged to false!)
+        let mut a2_be1 = WebAuthnAssertion::sign_ed25519(
+            "bob",
+            "tenant-acme-prod",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE | WEBAUTHN_FLAG_BE,
+            1,
+            Some("yk-bob-1".into()),
+            &bob_sk,
+        );
+        a2_be1.backup_eligible = false;
+        assert!(
+            ks.recover_tenant_halt_l3(&[a1.clone(), a2_be1], &action_hash, &wa_policy)
+                .is_err()
+        );
+        // Valid BE=0 Ed25519 second approver clears halt (ES256 + Ed25519 mixed quorum!), stale epoch 1 still rejected!
+        let a2 = WebAuthnAssertion::sign_ed25519(
+            "bob",
+            "tenant-acme-prod",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            42,
+            Some("yk-bob-1".into()),
+            &bob_sk,
+        );
+        ks.recover_tenant_halt_l3(&[a1, a2], &action_hash, &wa_policy)
             .expect("quorum ok");
         assert_eq!(
             ks.evaluate(
@@ -1197,5 +1750,220 @@ mod tests {
         assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
         assert_eq!(format_utc_rfc3339(1_796_497_200), "2026-12-05T19:00:00Z");
+    }
+
+    #[test]
+    fn webauthn_es256_and_ed25519_cryptographic_verification_and_tamper_rejection() {
+        let action_hash = Digest::compute(DigestAlgorithm::Sha256, b"approve-validation-job-42");
+        let other_hash = Digest::compute(DigestAlgorithm::Sha256, b"approve-validation-job-99");
+        let rp_id = "acme.internal";
+        let origin = "https://console.acme.internal:8443";
+
+        let p256_sk = P256SigningKey::from_bytes(&[0x55u8; 32].into()).unwrap();
+        let p256_wrong_sk = P256SigningKey::from_bytes(&[0x66u8; 32].into()).unwrap();
+        let ed_sk = Ed25519SigningKey::from_bytes(&[0x77u8; 32]);
+        let ed_wrong_sk = Ed25519SigningKey::from_bytes(&[0x88u8; 32]);
+
+        let p256_pk = WebAuthnPublicKey::from_p256_verifying_key(
+            p256_sk.verifying_key(),
+            Some("k-es".into()),
+        );
+        let ed_pk = WebAuthnPublicKey::from_ed25519_verifying_key(
+            &ed_sk.verifying_key(),
+            Some("k-ed".into()),
+        );
+
+        // Positive ES256 & Ed25519 (subdomain console.acme.internal matches rp_id acme.internal)
+        let es_ok = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            15,
+            Some("k-es".into()),
+            &p256_sk,
+        );
+        assert_eq!(
+            es_ok
+                .verify_with_key(&action_hash, rp_id, origin, &p256_pk)
+                .unwrap(),
+            15
+        );
+
+        let ed_ok = WebAuthnAssertion::sign_ed25519(
+            "bob",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            99,
+            Some("k-ed".into()),
+            &ed_sk,
+        );
+        assert_eq!(
+            ed_ok
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .unwrap(),
+            99
+        );
+
+        // Tampered ES256 signature byte rejected
+        let mut es_tampered = es_ok.clone();
+        let mut sig_bytes = decode_strict_base64(&es_tampered.signature_b64).unwrap();
+        let last = sig_bytes.len() - 1;
+        sig_bytes[last] ^= 0x01;
+        es_tampered.signature_b64 = BASE64_STD.encode(sig_bytes);
+        assert!(
+            es_tampered
+                .verify_with_key(&action_hash, rp_id, origin, &p256_pk)
+                .is_err()
+        );
+
+        // Tampered Ed25519 signature byte rejected
+        let mut ed_tampered = ed_ok.clone();
+        let mut ed_sig_bytes = decode_strict_base64(&ed_tampered.signature_b64).unwrap();
+        ed_sig_bytes[10] ^= 0x80;
+        ed_tampered.signature_b64 = BASE64_STD.encode(ed_sig_bytes);
+        assert!(
+            ed_tampered
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .is_err()
+        );
+
+        // Dummy base64 signature rejected
+        let mut dummy = es_ok.clone();
+        dummy.signature_b64 = "QUFBQUFBQUFBQUFBQUFBQQ==".to_string();
+        assert!(
+            dummy
+                .verify_with_key(&action_hash, rp_id, origin, &p256_pk)
+                .is_err()
+        );
+
+        // Wrong signing key rejected for both ES256 and Ed25519
+        let es_wrong_key = WebAuthnAssertion::sign_es256(
+            "alice",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            1,
+            Some("k-es".into()),
+            &p256_wrong_sk,
+        );
+        assert!(
+            es_wrong_key
+                .verify_with_key(&action_hash, rp_id, origin, &p256_pk)
+                .is_err()
+        );
+        let ed_wrong_key = WebAuthnAssertion::sign_ed25519(
+            "bob",
+            "tenant-acme",
+            rp_id,
+            origin,
+            action_hash.clone(),
+            WEBAUTHN_FLAGS_L3_HARDWARE,
+            1,
+            Some("k-ed".into()),
+            &ed_wrong_sk,
+        );
+        assert!(
+            ed_wrong_key
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .is_err()
+        );
+
+        // Wrong RP ID hash, domain suffix confusion, wrong origin, wrong challenge/action_hash
+        assert!(
+            es_ok
+                .verify_with_key(&action_hash, "other.internal", origin, &p256_pk)
+                .is_err()
+        );
+        assert!(
+            es_ok
+                .verify_with_key(&action_hash, rp_id, "https://evilacme.internal", &p256_pk)
+                .is_err()
+        );
+        assert!(
+            es_ok
+                .verify_with_key(&other_hash, rp_id, origin, &p256_pk)
+                .is_err()
+        );
+
+        // Flag violations in signed authenticatorData: UV=0, UP=0, BE=1, BS=1
+        for bad_flags in [
+            WEBAUTHN_FLAG_UP,                              // UV=0
+            WEBAUTHN_FLAG_UV,                              // UP=0
+            WEBAUTHN_FLAGS_L3_HARDWARE | WEBAUTHN_FLAG_BE, // BE=1
+            WEBAUTHN_FLAGS_L3_HARDWARE | WEBAUTHN_FLAG_BS, // BS=1
+        ] {
+            let mut bad = WebAuthnAssertion::sign_ed25519(
+                "bob",
+                "tenant-acme",
+                rp_id,
+                origin,
+                action_hash.clone(),
+                bad_flags,
+                1,
+                None,
+                &ed_sk,
+            );
+            // Even if caller tampers the outer metadata booleans, raw authenticatorData flags block it
+            bad.backup_eligible = false;
+            bad.backup_state = false;
+            bad.user_verified = true;
+            assert!(
+                bad.verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                    .is_err(),
+                "expected bad flags 0x{bad_flags:02x} to fail"
+            );
+        }
+
+        // Wrong clientDataJSON.type ("webauthn.create") and crossOrigin=true rejected even when validly signed
+        let rp_hash = Sha256::digest(rp_id.as_bytes());
+        let mut auth = Vec::with_capacity(37);
+        auth.extend_from_slice(&rp_hash);
+        auth.push(WEBAUTHN_FLAGS_L3_HARDWARE);
+        auth.extend_from_slice(&1u32.to_be_bytes());
+        for bad_cd in [
+            json!({"type": "webauthn.create", "challenge": webauthn_challenge_b64url(&action_hash), "origin": origin}),
+            json!({"type": "webauthn.get", "challenge": webauthn_challenge_b64url(&action_hash), "origin": origin, "crossOrigin": true}),
+            json!({"type": "webauthn.get", "challenge": webauthn_challenge_b64url(&other_hash), "origin": origin}),
+        ] {
+            let cd_bytes = serde_json::to_vec(&bad_cd).unwrap();
+            let mut msg = auth.clone();
+            msg.extend_from_slice(&Sha256::digest(&cd_bytes));
+            let sig = ed_sk.sign(&msg);
+            let bad_assertion = WebAuthnAssertion {
+                approver_id: "bob".into(),
+                backup_eligible: false,
+                backup_state: false,
+                user_verified: true,
+                origin: origin.into(),
+                target: "tenant-acme".into(),
+                action_hash: action_hash.clone(),
+                authenticator_data_b64: BASE64_STD.encode(&auth),
+                client_data_json_b64: BASE64_STD.encode(&cd_bytes),
+                signature_b64: BASE64_STD.encode(sig.to_bytes()),
+                credential_id: None,
+            };
+            assert!(
+                bad_assertion
+                    .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                    .is_err()
+            );
+        }
+
+        // Truncated authenticatorData (< 37 bytes) rejected
+        let mut short_auth = ed_ok.clone();
+        short_auth.authenticator_data_b64 = BASE64_STD.encode([0u8; 36]);
+        assert!(
+            short_auth
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .is_err()
+        );
     }
 }

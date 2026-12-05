@@ -50,7 +50,11 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
  "p256",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -61,8 +65,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
+ "ed25519-dalek",
  "hex",
  "hmac",
+ "p256",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -110,6 +116,7 @@ dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
  "fips204",
+ "getrandom 0.4.3",
  "jsonschema",
  "serde",
  "serde_json",
@@ -136,6 +143,7 @@ dependencies = [
  "aegis-autonomy",
  "aegis-cbom",
  "aegis-core",
+ "p256",
  "serde",
  "thiserror",
 ]
@@ -145,7 +153,9 @@ name = "aegis-validation"
 version = "0.1.0"
 dependencies = [
  "aegis-core",
+ "ed25519-dalek",
  "ipnet",
+ "p256",
  "serde",
  "serde_json",
  "thiserror",

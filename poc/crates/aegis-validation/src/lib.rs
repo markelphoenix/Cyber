@@ -4,7 +4,7 @@
 
 use aegis_core::{
     AssetRing, Digest, DigestAlgorithm, KillSwitchState, PurdueLevel, WebAuthnAssertion,
-    jcs_canonical_bytes_no_floats, verify_webauthn_quorum,
+    WebAuthnVerifierPolicy, jcs_canonical_bytes_no_floats, verify_webauthn_quorum,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -490,6 +490,8 @@ pub struct AdmissionContext {
     pub ot_and_mgmt_deny_cidrs: Vec<IpNet>,
     pub allow_single_tenant_byo_agpl: bool,
     pub max_allowed_ttl_seconds: u32,
+    /// Enrolled relying-party WebAuthn L3 public keys (default empty -> fail-closed).
+    pub webauthn_policy: WebAuthnVerifierPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,15 +650,18 @@ pub fn admit_validation_job(
     let requires_dual_quorum = targets_prod_it || job.mode == ValidationMode::ActiveExploit;
     let required = if requires_dual_quorum { 2 } else { 1 };
     let action_hash = job.canonical_action_hash()?;
-    let verified_approvers =
-        verify_webauthn_quorum(&job.approver_webauthn_assertions, &action_hash, required).map_err(
-            |err| match err {
-                aegis_core::CoreError::InsufficientQuorum { required, got } => {
-                    ValidationError::QuorumFailed { required, got }
-                }
-                _ => ValidationError::QuorumFailed { required, got: 0 },
-            },
-        )?;
+    let verified_approvers = verify_webauthn_quorum(
+        &job.approver_webauthn_assertions,
+        &action_hash,
+        required,
+        &ctx.webauthn_policy,
+    )
+    .map_err(|err| match err {
+        aegis_core::CoreError::InsufficientQuorum { required, got } => {
+            ValidationError::QuorumFailed { required, got }
+        }
+        _ => ValidationError::QuorumFailed { required, got: 0 },
+    })?;
 
     Ok(AdmissionReceipt {
         job_id: job.job_id.clone(),
@@ -780,16 +785,81 @@ pub fn score_blind_mode_post_hoc(
 mod tests {
     use super::*;
 
+    const TEST_RP_ID: &str = "console.acme.internal";
+    const TEST_ORIGIN: &str = "https://console.acme.internal";
+
+    fn test_p256_sk(seed: u8) -> p256::ecdsa::SigningKey {
+        p256::ecdsa::SigningKey::from_bytes(&[seed; 32].into()).unwrap()
+    }
+
+    fn test_ed_sk(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn test_ctx() -> AdmissionContext {
+        let mut policy = WebAuthnVerifierPolicy::new(TEST_RP_ID, TEST_ORIGIN);
+        policy.enroll(
+            "approver-1",
+            aegis_core::WebAuthnPublicKey::from_p256_verifying_key(
+                test_p256_sk(0x11).verifying_key(),
+                None,
+            ),
+        );
+        policy.enroll(
+            "alice",
+            aegis_core::WebAuthnPublicKey::from_p256_verifying_key(
+                test_p256_sk(0x22).verifying_key(),
+                None,
+            ),
+        );
+        policy.enroll(
+            "bob",
+            aegis_core::WebAuthnPublicKey::from_ed25519_verifying_key(
+                &test_ed_sk(0x33).verifying_key(),
+                None,
+            ),
+        );
+        AdmissionContext {
+            webauthn_policy: policy,
+            ..AdmissionContext::default()
+        }
+    }
+
     fn make_assertion(who: &str, hash: &Digest) -> WebAuthnAssertion {
-        WebAuthnAssertion {
-            approver_id: who.to_string(),
-            backup_eligible: false,
-            backup_state: false,
-            user_verified: true,
-            origin: "https://console.acme.internal".to_string(),
-            target: "tenant-acme-prod".to_string(),
-            action_hash: hash.clone(),
-            signature_b64: "QUFBQUFBQUFBQUFBQUFBQQ==".to_string(),
+        match who {
+            "bob" => WebAuthnAssertion::sign_ed25519(
+                who,
+                "tenant-acme-prod",
+                TEST_RP_ID,
+                TEST_ORIGIN,
+                hash.clone(),
+                aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+                1,
+                None,
+                &test_ed_sk(0x33),
+            ),
+            "alice" => WebAuthnAssertion::sign_es256(
+                who,
+                "tenant-acme-prod",
+                TEST_RP_ID,
+                TEST_ORIGIN,
+                hash.clone(),
+                aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+                1,
+                None,
+                &test_p256_sk(0x22),
+            ),
+            _ => WebAuthnAssertion::sign_es256(
+                who,
+                "tenant-acme-prod",
+                TEST_RP_ID,
+                TEST_ORIGIN,
+                hash.clone(),
+                aegis_core::WEBAUTHN_FLAGS_L3_HARDWARE,
+                1,
+                None,
+                &test_p256_sk(0x11),
+            ),
         }
     }
 
@@ -838,11 +908,31 @@ mod tests {
     fn admits_valid_job_and_enforces_dual_party_quorum_on_prod() {
         let now = 1_796_497_200;
         let ks = KillSwitchState::new(now, 120).unwrap();
-        let ctx = AdmissionContext::default();
+        let ctx = test_ctx();
         let job = base_job();
+        // Default AdmissionContext with empty WebAuthn key registry MUST fail closed!
+        assert!(matches!(
+            admit_validation_job(&job, &ks, &AdmissionContext::default(), now, 1),
+            Err(ValidationError::QuorumFailed {
+                required: 1,
+                got: 0
+            })
+        ));
         let receipt = admit_validation_job(&job, &ks, &ctx, now, 1).expect("admitted");
         assert_eq!(receipt.verified_approvers, 1);
         assert!(!receipt.requires_dual_quorum);
+
+        // Tampered WebAuthn signature rejected
+        let mut tampered = job.clone();
+        tampered.approver_webauthn_assertions[0].signature_b64 =
+            "QUFBQUFBQUFBQUFBQUFBQQ==".to_string();
+        assert!(matches!(
+            admit_validation_job(&tampered, &ks, &ctx, now, 1),
+            Err(ValidationError::QuorumFailed {
+                required: 1,
+                got: 0
+            })
+        ));
 
         // Targeting prod requires >= 2 distinct BE=0 approvers
         let mut prod_job = base_job();

@@ -63,6 +63,12 @@ REQUIRED_TRACK_B_FILES = sorted(
         "poc/crates/aegis-camel/Cargo.toml",
         "poc/crates/aegis-cbom/Cargo.toml",
         "poc/crates/aegis-cli/Cargo.toml",
+        "poc/crates/aegis-cli/src/lib.rs",
+        "poc/crates/aegis-cli/src/ui_assets/app.css",
+        "poc/crates/aegis-cli/src/ui_assets/app.js",
+        "poc/crates/aegis-cli/src/ui_assets/index.html",
+        "poc/crates/aegis-cli/src/web_ui.rs",
+        "poc/crates/aegis-cli/tests/serve_ui.rs",
         "poc/crates/aegis-core/Cargo.toml",
         "poc/crates/aegis-ices/Cargo.toml",
         "poc/crates/aegis-mcpd/Cargo.toml",
@@ -411,19 +417,31 @@ def test_track_b_license_boundaries_unsafe_forbid_configs_and_ci_sha_pins() -> N
                 f"{rs_path.relative_to(REPO_ROOT)} must start with #![forbid(unsafe_code)]"
             )
 
-    # 4. Docker Compose license hygiene: zero archived AGPL-3.0 MinIO, no :latest tags (ADR 0001/0005/0006).
+    # 4. Docker Compose & Dockerfile hygiene: zero MinIO, no :latest, immutable @sha256: digests (ADR 0001/0005/0006).
+    digest_pin_re = re.compile(r"@sha256:[0-9a-f]{64}$")
     compose = (REPO_ROOT / "poc/docker-compose.yml").read_text(encoding="utf-8")
     for line in compose.splitlines():
         stripped = line.strip()
         if stripped.startswith("image:"):
-            assert "minio/" not in stripped.lower(), f"Archived AGPL-3.0 MinIO banned: {stripped}"
-            assert not stripped.endswith(":latest"), f"Mutable :latest image tag forbidden: {stripped}"
-    assert "rustfs/rustfs:1.0.7" in compose
+            img_ref = stripped.split("image:", 1)[1].strip()
+            assert "minio/" not in img_ref.lower(), f"Archived AGPL-3.0 MinIO banned: {stripped}"
+            assert ":latest" not in img_ref, f"Mutable :latest image tag forbidden: {stripped}"
+            assert digest_pin_re.search(img_ref), f"Image not pinned to @sha256: digest: {stripped}"
+    assert "rustfs/rustfs:1.0.7@sha256:" in compose
 
-    # 4b. CEL policy syntax hygiene: CEL uses `//` comments, never `#`.
+    dockerfile = (REPO_ROOT / "poc/Dockerfile").read_text(encoding="utf-8")
+    for line in dockerfile.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("FROM "):
+            from_ref = stripped.split()[1]
+            assert digest_pin_re.search(from_ref), f"Dockerfile FROM not pinned to @sha256: digest: {stripped}"
+
+    # 4b. CEL policy syntax hygiene: CEL uses `//` comments (never `#`) and standard `in` list membership.
     cel_text = (REPO_ROOT / "poc/policies/mcp_policy.cel").read_text(encoding="utf-8")
     hash_comments = [ln for ln in cel_text.splitlines() if ln.lstrip().startswith("#")]
     assert not hash_comments, f"Invalid `#` comments in CEL policy (use `//`): {hash_comments}"
+    assert ".aud.contains(" not in cel_text, "Use strict CEL `in` list membership for `aud`, not `.contains()`"
+    assert " in request.auth.claims.aud" in cel_text
 
     # 4c. Vector 0.44+ config hygiene: http_server uses `decoding.codec`, no duplicate verbose route.
     vec_toml = tomllib.loads((REPO_ROOT / "poc/config/vector/vector.toml").read_text(encoding="utf-8"))
@@ -432,10 +450,13 @@ def test_track_b_license_boundaries_unsafe_forbid_configs_and_ci_sha_pins() -> N
     assert http_src["decoding"]["codec"] == "json"
     assert vec_toml["sinks"]["clickhouse_verbose"]["inputs"] == ["route_priority._unmatched"]
 
-    # 5. Statime crates.io collision guard (ADR 0010 Box 5) & deny.toml allowlist.
+    # 5. Statime crates.io collision guard (ADR 0010 Box 5) & deny.toml allowlist (`Unicode-3.0` scoped to exceptions).
     deny = tomllib.loads((REPO_ROOT / "poc/deny.toml").read_text(encoding="utf-8"))
     for lic in ("Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "MPL-2.0", "OpenSSL"):
         assert lic in deny["licenses"]["allow"], f"Missing required ADR 0009 license `{lic}` in deny.toml"
+    assert "Unicode-3.0" not in deny["licenses"]["allow"], "Unicode-3.0 must be scoped via [[licenses.exceptions]]"
+    unicode_excs = [e["name"] for e in deny["licenses"]["exceptions"] if "Unicode-3.0" in e["allow"]]
+    assert "unicode-ident" in unicode_excs and len(unicode_excs) >= 10
     banned_names = {entry["name"] for entry in deny["bans"]["deny"]}
     assert {"statime", "suricata"}.issubset(banned_names)
 
