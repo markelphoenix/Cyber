@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(addr) = cli.serve_http {
-        let now_s = chrono::Utc::now().timestamp();
+        let now_s = aegis_core::now_epoch_s();
         let state = Arc::new(GatewayServerState {
             policy: HttpGatewayPolicy::default(),
             kill_switch: Mutex::new(KillSwitchState::new(now_s, cli.lease_ttl_s)?),
@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => serde_json::from_str::<BrokerPolicy>(&std::fs::read_to_string(path)?)?,
         None => BrokerPolicy::default(),
     };
-    let now_s = chrono::Utc::now().timestamp();
+    let now_s = aegis_core::now_epoch_s();
     let ks = KillSwitchState::new(now_s, cli.lease_ttl_s)?;
     let signer = DualCheckpointSigner::from_seeds(
         "kms://local/aegis-mcpd-ed25519",

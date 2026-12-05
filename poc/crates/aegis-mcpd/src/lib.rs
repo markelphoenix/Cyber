@@ -783,10 +783,10 @@ impl StdioBroker {
                 .unwrap_or_default()
                 .to_string();
             let req_id = req.get("id").cloned();
-            let now = chrono::Utc::now();
-            let ts = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let now_s = aegis_core::now_epoch_s();
+            let ts = aegis_core::format_utc_rfc3339(now_s);
 
-            match self.inspect_client_request(&req, now.timestamp(), &ts) {
+            match self.inspect_client_request(&req, now_s, &ts) {
                 Ok(forwarded) => {
                     let wire = serde_json::to_string(&forwarded)
                         .map_err(|e| McpdError::InvalidJsonRpc(e.to_string()))?;

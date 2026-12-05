@@ -203,7 +203,7 @@ async fn send_raw_http_post(
 
 #[tokio::test]
 async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
-    let now = chrono::Utc::now().timestamp();
+    let now = aegis_core::now_epoch_s();
     let pin = format!("sha256:{}", "4".repeat(64));
     let mut policy = HttpGatewayPolicy::default();
     policy

@@ -14,7 +14,6 @@
 use aegis_core::{Digest, DigestAlgorithm, jcs_canonical_bytes_no_floats};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use p256::PublicKey;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -84,18 +83,49 @@ impl TrustedJwks {
         self.keys.insert(kid.into(), key);
     }
 
-    /// Parses and pins an RFC 7517 EC P-256 JWK JSON string under `kid`.
+    /// Parses and pins an RFC 7517 EC P-256 JWK JSON string under `kid` (validates curve membership).
     pub fn insert_p256_jwk(
         &mut self,
         kid: impl Into<String>,
         jwk_json: &str,
     ) -> Result<(), TeeError> {
         let kid_s = kid.into();
-        let pk = PublicKey::from_jwk_str(jwk_json).map_err(|e| TeeError::InvalidPinnedJwk {
+        let make_err = |msg: String| TeeError::InvalidPinnedJwk {
             kid: kid_s.clone(),
-            reason: e.to_string(),
-        })?;
-        self.keys.insert(kid_s, VerifyingKey::from(&pk));
+            reason: msg,
+        };
+        let v: Value = serde_json::from_str(jwk_json).map_err(|e| make_err(e.to_string()))?;
+        if v.get("kty").and_then(Value::as_str) != Some("EC")
+            || v.get("crv").and_then(Value::as_str) != Some("P-256")
+        {
+            return Err(make_err("expected kty=EC and crv=P-256".to_string()));
+        }
+        let x_b64 = v
+            .get("x")
+            .and_then(Value::as_str)
+            .ok_or_else(|| make_err("missing JWK `x` coordinate".to_string()))?;
+        let y_b64 = v
+            .get("y")
+            .and_then(Value::as_str)
+            .ok_or_else(|| make_err("missing JWK `y` coordinate".to_string()))?;
+        let x = B64URL
+            .decode(x_b64.as_bytes())
+            .map_err(|e| make_err(format!("invalid `x` base64url: {e}")))?;
+        let y = B64URL
+            .decode(y_b64.as_bytes())
+            .map_err(|e| make_err(format!("invalid `y` base64url: {e}")))?;
+        if x.len() != 32 || y.len() != 32 {
+            return Err(make_err(
+                "P-256 `x` and `y` coordinates must each be 32 bytes".to_string(),
+            ));
+        }
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        sec1[1..33].copy_from_slice(&x);
+        sec1[33..65].copy_from_slice(&y);
+        let vk = VerifyingKey::from_sec1_bytes(&sec1)
+            .map_err(|e| make_err(format!("invalid P-256 point: {e}")))?;
+        self.keys.insert(kid_s, vk);
         Ok(())
     }
 
@@ -625,10 +655,22 @@ mod tests {
         SigningKey::from_bytes(&[b; 32].into()).expect("valid p256 scalar")
     }
 
+    fn vk_to_jwk(vk: &VerifyingKey) -> Value {
+        let ep = vk.to_sec1_point(false);
+        let bytes = ep.as_bytes();
+        assert_eq!(bytes.len(), 65);
+        json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": B64URL.encode(&bytes[1..33]),
+            "y": B64URL.encode(&bytes[33..65]),
+        })
+    }
+
     #[test]
     fn verifies_adr_0010_composite_ear_jwt_via_pinned_jwk_and_rust_ear() {
         let sk = key_from_byte(7);
-        let jwk_str = PublicKey::from(sk.verifying_key()).to_jwk_string();
+        let jwk_str = serde_json::to_string(&vk_to_jwk(sk.verifying_key())).unwrap();
         let mut jwks = TrustedJwks::new();
         jwks.insert_p256_jwk("trustee-2026-q4", &jwk_str)
             .expect("pin jwk");
@@ -680,9 +722,7 @@ mod tests {
         let payload = adr10_ear_payload();
 
         // 1. Inline attacker header.jwk spoof (broker.rs:374) MUST FAIL!
-        let attacker_jwk: Value =
-            serde_json::from_str(&PublicKey::from(attacker_sk.verifying_key()).to_jwk_string())
-                .unwrap();
+        let attacker_jwk = vk_to_jwk(attacker_sk.verifying_key());
         let spoofed =
             sign_es256_jwt(&attacker_sk, "trustee-k1", &payload, Some(attacker_jwk)).unwrap();
         assert_eq!(
@@ -770,9 +810,7 @@ mod tests {
 
         // 10. Benign inline header.jwk signed by REAL pinned key is ignored by default,
         // and hard-rejected when `reject_inline_jwk_presence = true`.
-        let trusted_jwk: Value =
-            serde_json::from_str(&PublicKey::from(trusted_sk.verifying_key()).to_jwk_string())
-                .unwrap();
+        let trusted_jwk = vk_to_jwk(trusted_sk.verifying_key());
         let with_inline = sign_es256_jwt(
             &trusted_sk,
             "trustee-k1",

@@ -3,14 +3,46 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
 use sha3::Sha3_256;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+/// Returns current Unix timestamp in whole UTC seconds using only `std::time`.
+pub fn now_epoch_s() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats a Unix UTC timestamp (seconds) as strict RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`
+/// without external date crates (Howard Hinnant civil-from-days algorithm).
+pub fn format_utc_rfc3339(epoch_s: i64) -> String {
+    let days = epoch_s.div_euclid(86_400);
+    let secs_of_day = epoch_s.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
 
 /// IEEE-754 double-precision safe integer ceiling (`2^53 - 1`) enforced by `merkle-flight-recorder-entry.schema.json`.
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -1127,5 +1159,10 @@ mod tests {
         worm.backend = KopiaBackendKind::RustFsS3ObjectLock;
         worm.max_remaining_retention_days_cap = Some(36_500); // 100yr billing DoS
         assert!(worm.validate().is_err());
+
+        // Stdlib UTC RFC 3339 formatting (epoch, leap day, ADR 0010 timestamp)
+        assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(format_utc_rfc3339(1_796_497_200), "2026-12-05T19:00:00Z");
     }
 }

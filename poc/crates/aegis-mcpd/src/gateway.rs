@@ -472,7 +472,7 @@ async fn handle_mcp_post(
         body: Some(&body),
         upstream_headers,
     };
-    let now_s = chrono::Utc::now().timestamp();
+    let now_s = aegis_core::now_epoch_s();
     let mut ks = state.kill_switch.lock().expect("kill switch lock");
     match evaluate_http_mcp(&state.policy, &mut ks, &req, now_s) {
         Ok(plan) => (
