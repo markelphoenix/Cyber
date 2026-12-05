@@ -87,8 +87,8 @@ Audit status reflects facts verified in December 2026 across all named open-sour
 Regenerate all tables directly via [tco_calculator.py](../tools/tco_calculator.py):
 
 ```powershell
-	python tools/tco_calculator.py --endpoints 1000 --format markdown
-	python tools/tco_calculator.py --scale-matrix --format markdown
+python tools/tco_calculator.py --endpoints 1000 --format markdown
+python tools/tco_calculator.py --scale-matrix --format markdown
 ```
 
 - **1,000 endpoints (800 WS / 200 Srv, 3-year software list, excl. labor):**

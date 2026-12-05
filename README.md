@@ -28,21 +28,21 @@
 Regenerate this tracked file list with `git ls-files`.
 
 ```text
-	.gitignore
-	README.md
-	docs/
-	  adr/
-	    0001-licensing-boundary.md
-	    0002-progressive-autonomy.md
-	    0003-mcp-and-camel-security.md
-	  architecture/
-	    aegismesh-v2.md
-	  compliance-mapping.md
-	  panel-playbook.md
-	tests/
-	  test_tco_calculator.py
-	tools/
-	  tco_calculator.py
+.gitignore
+README.md
+docs/
+  adr/
+    0001-licensing-boundary.md
+    0002-progressive-autonomy.md
+    0003-mcp-and-camel-security.md
+  architecture/
+    aegismesh-v2.md
+  compliance-mapping.md
+  panel-playbook.md
+tests/
+  test_tco_calculator.py
+tools/
+  tco_calculator.py
 ```
 
 Total tracked deliverables: 10 files.
@@ -54,24 +54,24 @@ Total tracked deliverables: 10 files.
 Run the unit and CLI tests:
 
 ```powershell
-	pytest -v tests/
+pytest -v tests/
 ```
 
 Generate the 1,000-endpoint apples-to-apples software list and all-in TCO tables:
 
 ```powershell
-	python tools/tco_calculator.py --endpoints 1000 --format markdown
+python tools/tco_calculator.py --endpoints 1000 --format markdown
 ```
 
 Generate the multi-scale matrix (250 / 2,500 / 15,000 endpoints), AWS Network Firewall NAT Gateway waiver comparison, Poisson prompt-cache LLM triage costs, and air-gapped GPU TCO:
 
 ```powershell
-	python tools/tco_calculator.py --scale-matrix --format markdown
+python tools/tco_calculator.py --scale-matrix --format markdown
 ```
 
 Model a custom fleet with a 35% commercial EA discount and export JSON or CSV:
 
 ```powershell
-	python tools/tco_calculator.py --endpoints 2500 --ws-ratio 0.75 --discount 35 --format csv
-	python tools/tco_calculator.py --all --alerts-per-day 2500 --ttl-seconds 3600 --format json
+python tools/tco_calculator.py --endpoints 2500 --ws-ratio 0.75 --discount 35 --format csv
+python tools/tco_calculator.py --all --alerts-per-day 2500 --ttl-seconds 3600 --format json
 ```

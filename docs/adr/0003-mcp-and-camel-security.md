@@ -35,10 +35,10 @@ Route all remote HTTP MCP traffic through `Agentgateway` (Rust, `Apache-2.0`). T
 Reference CEL policy contract (planned for Track B POC `poc/policies/mcp_policy.cel`):
 
 ```cel
-	request.auth.claims.aud.contains("https://mcp.corp.internal/billing") &&
-	request.headers["mcp-method"] == "tools/call" &&
-	!(request.headers["mcp-name"] in ["export_payroll_csv", "dump_aws_iam_keys"]) &&
-	tool.schema_sha256 == policy.pinned_hashes[request.headers["mcp-name"]]
+request.auth.claims.aud.contains("https://mcp.corp.internal/billing") &&
+request.headers["mcp-method"] == "tools/call" &&
+!(request.headers["mcp-name"] in ["export_payroll_csv", "dump_aws_iam_keys"]) &&
+tool.schema_sha256 == policy.pinned_hashes[request.headers["mcp-name"]]
 ```
 
 ### 3. Cross-OS local `stdio` MCP broker (`aegis-mcpd`)

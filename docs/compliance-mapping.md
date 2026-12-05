@@ -47,7 +47,7 @@ Verified against **EO 14412** and **OMB M-26-15** (June 2026), and **NIST IR 854
 
 ## Workplace privacy, AI governance, and active deception limits
 
-Several Plane 2 and Plane 6 controls intersect non-security statutes. Enforce these guardrails before enabling optional modules:
+Several controls across Planes 1, 2, 3, and 5 intersect non-security statutes. Enforce these guardrails before enabling optional modules:
 
 | Control module | Applicable legal regimes | Mandatory engineering and policy guardrail |
 | :--- | :--- | :--- |

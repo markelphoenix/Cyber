@@ -78,7 +78,6 @@ flowchart TB
     HOT --> TA
     HOT --> TB
     TB --> TC
-    P6 --> VP
     VP --> REP
     REP --> P1
     REP --> P3
@@ -104,7 +103,7 @@ flowchart TB
 
 ### Non-browser TLS inspection triad without universal MITM
 
-Breaking TLS globally breaks certificate pinning, adds latency, and weakens privacy posture. AegisMesh v2 combines four complementary telemetry sources instead:
+Breaking TLS globally breaks certificate pinning, adds latency, and weakens privacy posture. AegisMesh v2 pairs a core three-part inspection triad with an optional selective forward proxy instead:
 
 1. **Browser extension or enterprise browser:** Reads SaaS and generative AI DOM content in plaintext before TLS encryption.
 2. **Linux eBPF uprobes:** Attaches to `OpenSSL`, `BoringSSL`, and Go TLS libraries on servers and containers. Note that statically linked stripped binaries and `rustls` workloads limit uprobe coverage and require host socket metadata or sidecar proxies.
@@ -238,8 +237,8 @@ Before procuring Tier-3 inline DC hardware at scale, execute a reproducible `TRe
 All 3-year license, labor, AWS Network Firewall, Poisson LLM prompt-cache, and air-gapped GPU calculations live in [tco_calculator.py](../../tools/tco_calculator.py). Regenerate markdown tables with:
 
 ```powershell
-	python tools/tco_calculator.py --endpoints 1000 --format markdown
-	python tools/tco_calculator.py --scale-matrix --format markdown
+python tools/tco_calculator.py --endpoints 1000 --format markdown
+python tools/tco_calculator.py --scale-matrix --format markdown
 ```
 
 See [panel-playbook.md](../panel-playbook.md) for the economic break-even analysis and competitive pricing table.
