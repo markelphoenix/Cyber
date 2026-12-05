@@ -27,7 +27,6 @@ class TestSoftwareComparison1000Endpoints:
 
     def test_reference_totals(self) -> None:
         rows, dcu = calc.calculate_software_comparison(workstations=800, servers=200)
-        by_prefix = {r.platform.split("(")[0].strip() + "|" + r.platform: r for r in rows}
 
         def find(substr: str) -> calc.SoftwareRow:
             matches = [r for r in rows if substr in r.platform]
@@ -73,13 +72,14 @@ class TestSoftwareComparison1000Endpoints:
         cs_ent = find("CrowdStrike Falcon Enterprise")
         assert calc.round_half_up_int(cs_ent.annual_list_usd) == 184_990
         assert calc.round_half_up_int(cs_ent.horizon_list_usd) == 554_970
-        assert len(by_prefix) == len(rows)
+        assert len({r.platform for r in rows}) == len(rows)
 
     def test_ea_discount_does_not_double_discount_dcu_servers(self) -> None:
         rows, dcu = calc.calculate_software_comparison(800, 200, discount_pct=30.0)
         dcu_row = next(r for r in rows if "Optimal DCU Commit" in r.platform)
         expected_annual_net = (800 * 5.20 * 12.0 * 0.70) + dcu.total_annual_usd
         assert dcu_row.annual_net_usd == pytest.approx(expected_annual_net, abs=1e-6)
+        assert "EA discount exceeds DCU; PAYG net is lower." in dcu_row.notes
 
 
 class TestMultiScaleAllInTco:
@@ -145,22 +145,30 @@ class TestMultiScaleAllInTco:
 
     def test_discounted_commercial_spot_checks(self) -> None:
         cs_2500_30 = next(
-            r for r in calc.calculate_all_in_tco(2_500, discount_pct=30.0) if r.option == "CrowdStrike Falcon Enterprise"
+            r
+            for r in calc.calculate_all_in_tco(2_500, discount_pct=30.0)
+            if r.option == "CrowdStrike Falcon Enterprise"
         )
         assert cs_2500_30.all_in_total_usd == pytest.approx(1_511_197.50, abs=0.01)
 
         cs_15k_40 = next(
-            r for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0) if r.option == "CrowdStrike Falcon Enterprise"
+            r
+            for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0)
+            if r.option == "CrowdStrike Falcon Enterprise"
         )
         assert cs_15k_40.all_in_total_usd == pytest.approx(6_344_730.00, abs=0.01)
 
         trend_2500_35 = next(
-            r for r in calc.calculate_all_in_tco(2_500, discount_pct=35.0) if r.option == "TrendAI Vision One (Full XDR Bundle)"
+            r
+            for r in calc.calculate_all_in_tco(2_500, discount_pct=35.0)
+            if r.option == "TrendAI Vision One (Full XDR Bundle)"
         )
         assert trend_2500_35.all_in_total_usd == pytest.approx(1_552_050.00, abs=0.01)
 
         trend_15k_40 = next(
-            r for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0) if r.option == "TrendAI Vision One (Full XDR Bundle)"
+            r
+            for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0)
+            if r.option == "TrendAI Vision One (Full XDR Bundle)"
         )
         assert trend_15k_40.all_in_total_usd == pytest.approx(6_903_000.00, abs=0.01)
 
@@ -215,7 +223,6 @@ class TestDefenderDcuOptimizer:
         assert plan.tiers_selected["Tier 7 (350k)"] >= 6
 
     def test_matches_bruteforce_under_60k(self) -> None:
-        small_tiers = [(5_000, 4_500.0), (10_000, 8_800.0), (25_000, 21_500.0), (50_000, 42_000.0)]
         for spend in (4_499.0, 4_501.0, 9_900.0, 14_999.0, 22_000.0, 35_040.0, 48_000.0):
             best = spend
             for c50 in range(2):
@@ -227,8 +234,30 @@ class TestDefenderDcuOptimizer:
                             total = cost + max(0.0, spend - cov)
                             if total < best:
                                 best = total
-            assert small_tiers[0][0] == 5_000
             assert calc.optimize_defender_dcu(spend).total_annual_usd == pytest.approx(best, abs=1e-6)
+
+    def test_extreme_float_bulk_peeling_does_not_crash(self) -> None:
+        # Regression: float subtraction above 2**53 previously caused negative rem (IndexError)
+        # or billion-unit rem (MemoryError) in optimize_defender_dcu.
+        for spend in (7.364738494518709e24, 6.767027204280371e24, 1e30):
+            plan = calc.optimize_defender_dcu(spend)
+            assert plan.committed_dcu > 0
+            assert plan.effective_discount_pct == pytest.approx(22.0, abs=1e-6)
+            assert plan.total_annual_usd <= spend * 0.78 + 1e-6 * spend
+
+    def test_bulk_peeling_matches_full_dp_across_700k_boundary(self) -> None:
+        step = calc.DCU_STEP_UNIT
+        tiers = [(d // step, round(d * (1.0 - disc), 6)) for d, _, disc in calc.DCU_TIERS]
+        for spend in (700_000.0, 700_001.0, 704_501.0, 750_000.0, 800_000.0, 1_050_001.0):
+            max_u = math.ceil(spend / step) + 70
+            dp = [float("inf")] * (max_u + 1)
+            dp[0] = 0.0
+            for u in range(1, max_u + 1):
+                for tu, tc in tiers:
+                    if tu <= u and dp[u - tu] + tc < dp[u]:
+                        dp[u] = dp[u - tu] + tc
+            expected = min(dp[u] + max(0.0, spend - u * step) for u in range(max_u + 1))
+            assert calc.optimize_defender_dcu(spend).total_annual_usd == pytest.approx(expected, abs=1e-6)
 
 
 class TestAnfwComparison:
@@ -283,14 +312,30 @@ class TestPoissonLlmAndGpu:
         assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_jan, 2_500, 300)) == 855.10
         assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_dec, 10_000, 300)) == 1_710
         assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_jan, 10_000, 300)) == 3_420
-        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_jan, 10_000, 300, output_tokens=4_000)) == 10_170
+        assert calc.round_half_up_int(
+            calc.calculate_llm_monthly_cost(gem_jan, 10_000, 300, output_tokens=4_000)
+        ) == 10_170
 
         assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, None)) == 43.80
         assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, 300)) == 74.33
         assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, 3_600)) == 44.89
         assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 2_500, 300)) == 1_095.18
         assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(sonnet, 10_000, 300)) == 4_380
-        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(sonnet, 10_000, 300, output_tokens=4_000)) == 13_380
+        assert calc.round_half_up_int(
+            calc.calculate_llm_monthly_cost(sonnet, 10_000, 300, output_tokens=4_000)
+        ) == 13_380
+
+    def test_ttl_zero_is_uncached_and_intermediate_ttl_uses_1h_write_tier(self) -> None:
+        haiku = calc.LLM_MODELS[0]
+        # ttl=0 disables caching: standard 1.0x input rate on all 8,000 input tokens (no 1.25x surcharge)
+        uncached = calc.calculate_llm_monthly_cost(haiku, 100, 0.0)
+        expected_uncached = 3_000 * (8_000 * 0.10 + 1_000 * 0.50) / 1_000_000.0
+        assert uncached == pytest.approx(expected_uncached, abs=1e-9)
+
+        # ttl=1800s exceeds 5-min tier (300s), so Anthropic-style models use the 1h write multiplier (2.0x)
+        mid_default = calc.calculate_llm_monthly_cost(haiku, 100, 1_800.0)
+        mid_explicit_1h = calc.calculate_llm_monthly_cost(haiku, 100, 1_800.0, write_multiplier=2.0)
+        assert mid_default == pytest.approx(mid_explicit_1h, abs=1e-9)
 
     def test_cascade_90_10_at_2500_per_day(self) -> None:
         _, _, c5 = calc.calculate_cascade_monthly_cost(2_500.0, 300.0)
@@ -348,8 +393,9 @@ class TestValidationAndEdgeCases:
             calc.calculate_all_in_tco(1_000, hours_per_year=math.nan)
 
     def test_custom_hours_and_tokens_render_dynamically(self) -> None:
+        script = str(REPO_ROOT / "tools" / "tco_calculator.py")
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "tools" / "tco_calculator.py"), "--endpoints", "100", "--hours-per-month", "720"],
+            [sys.executable, script, "--endpoints", "100", "--hours-per-month", "720"],
             capture_output=True,
             text=True,
             check=False,
@@ -358,7 +404,7 @@ class TestValidationAndEdgeCases:
         assert "720 h/mo (8,640 h/yr)" in proc.stdout
 
         proc_llm = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "tools" / "tco_calculator.py"), "--llm", "--output-tokens", "500"],
+            [sys.executable, script, "--llm", "--output-tokens", "500"],
             capture_output=True,
             text=True,
             check=False,
@@ -366,6 +412,29 @@ class TestValidationAndEdgeCases:
         assert proc_llm.returncode == 0, proc_llm.stderr
         assert "500 / 2,000 out" in proc_llm.stdout
         assert "$206.15/mo" not in proc_llm.stdout
+
+    def test_rounding_negative_zero_and_huge_values(self) -> None:
+        rounded = calc.round_half_up_cents(-0.001)
+        assert rounded == 0.0
+        assert math.copysign(1.0, rounded) == 1.0
+        assert calc.fmt_usd(-0.001, cents=True) == "$0.00"
+        assert calc.round_half_up_int(1e28) == int(1e28)
+        assert calc.round_half_up_cents(1e28) == 1e28
+
+    def test_split_endpoints_large_int_and_bad_anchors(self) -> None:
+        ws, srv = calc.split_endpoints(10**18 + 65, ws_ratio=1.0)
+        assert ws == 10**18 + 65
+        assert srv == 0
+        ws0, srv0 = calc.split_endpoints(10**18 + 65, ws_ratio=0.0)
+        assert ws0 == 0
+        assert srv0 == 10**18 + 65
+
+        with pytest.raises(ValueError):
+            calc.interpolate_anchor(500, [1.0, 2.0], anchors=[100, 100])
+        with pytest.raises(ValueError):
+            calc.interpolate_anchor(500, [1.0, 2.0], anchors=[0, 100])
+        with pytest.raises(ValueError):
+            calc.render_scale_matrix_markdown([], 0.8, 3, 0.0, 180_000.0, {})
 
 
 class TestCliExecution:
@@ -412,7 +481,17 @@ class TestCliExecution:
 
     def test_json_all_sections_valid(self) -> None:
         proc = subprocess.run(
-            [sys.executable, self.script, "--all", "--alerts-per-day", "2500", "--ttl-seconds", "3600", "--format", "json"],
+            [
+                sys.executable,
+                self.script,
+                "--all",
+                "--alerts-per-day",
+                "2500",
+                "--ttl-seconds",
+                "3600",
+                "--format",
+                "json",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -421,13 +500,110 @@ class TestCliExecution:
         data = json.loads(proc.stdout)
         assert set(data.keys()) == {"software_comparison", "scale_matrix", "anfw", "llm_triage", "gpu_tco"}
         assert data["llm_triage"]["cascade_90_10_2500_day_1h_usd"] == 160.81
+        assert data["llm_triage"]["cascade_90_10_custom"]["ttl_custom_monthly_usd"] == 160.81
 
-    def test_invalid_cli_returns_exit_code_2(self) -> None:
+    def test_alerts_per_day_only_emits_single_llm_section_with_custom_ttl_and_cascade(self) -> None:
         proc = subprocess.run(
-            [sys.executable, self.script, "--endpoints", "0"],
+            [
+                sys.executable,
+                self.script,
+                "--alerts-per-day",
+                "500",
+                "--ttl-seconds",
+                "600",
+                "--output-tokens",
+                "500",
+                "--format",
+                "csv",
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 2
-        assert "error:" in proc.stderr
+        assert proc.returncode == 0, proc.stderr
+        rows = list(csv.DictReader(io.StringIO(proc.stdout)))
+        assert len(rows) == 5  # 4 models + 1 cascade row
+        assert all(row["section"] == "llm" for row in rows)
+        assert all(row["custom_ttl_seconds"] == "600" for row in rows)
+        assert all(row["high_output_tokens"] == "2000" for row in rows)
+        assert rows[-1]["model"] == "90% Haiku + 10% Sonnet cascade"
+
+    def test_llm_json_scales_high_output_tokens(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--llm", "--output-tokens", "500", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        first = json.loads(proc.stdout)["llm_triage"]["models"][0]
+        assert first["output_tokens"] == 500
+        assert first["high_output_tokens"] == 2_000
+        assert first["ttl_5m_high_out_monthly_usd"] == 5.24
+
+    def test_display_precision_and_singular_block_grammar(self) -> None:
+        p_disc = subprocess.run(
+            [sys.executable, self.script, "--endpoints", "1000", "--discount", "12.5"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_disc.returncode == 0, p_disc.stderr
+        assert "12.5% lic discount applied" in p_disc.stdout
+        assert "1x 500 Mbps NetSensor/Sandbox block " in p_disc.stdout
+
+        p_sm = subprocess.run(
+            [sys.executable, self.script, "--scale-matrix", "--ws-ratio", "0.333", "--hours-per-month", "720"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_sm.returncode == 0, p_sm.stderr
+        assert "`33.3%` WS / `66.7%` Srv" in p_sm.stdout
+        assert "720 h/mo" in p_sm.stdout
+
+        p_gpu = subprocess.run(
+            [sys.executable, self.script, "--gpu", "--kwh-rate", "0.1234", "--pue", "1.456"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_gpu.returncode == 0, p_gpu.stderr
+        assert "`$0.1234/kWh`" in p_gpu.stdout
+        assert "`1.456 PUE`" in p_gpu.stdout
+
+    def test_huge_endpoints_and_overflow_handled_cleanly(self) -> None:
+        p_huge = subprocess.run(
+            [sys.executable, self.script, "--endpoints", str(10**26), "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_huge.returncode == 0, p_huge.stderr
+
+        p_ovf = subprocess.run(
+            [sys.executable, self.script, "--endpoints", str(10**400), "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_ovf.returncode == 2
+        assert "error:" in p_ovf.stderr
+
+    def test_invalid_cli_returns_exit_code_2(self) -> None:
+        bad_invocations = [
+            ["--endpoints", "0"],
+            ["--scale-matrix", "--scales", "250,250"],
+            ["--anfw", "--anfw-tb", "10,10"],
+            ["--endpoints", "500", "--workstations", "100", "--servers", "900"],
+            ["--workstations", "100", "--servers", "900", "--scale-matrix"],
+        ]
+        for argv in bad_invocations:
+            proc = subprocess.run(
+                [sys.executable, self.script, *argv],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 2, f"Expected rc=2 for {argv}, got {proc.returncode}"
+            assert "error:" in proc.stderr

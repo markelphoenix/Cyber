@@ -44,8 +44,8 @@ M365_E5_MONTHLY_PER_USER = 60.00
 
 TREND_CREDIT_USD = 1.00
 TREND_CORE_CREDITS = 45
-TREND_ESSENTIALS_CREDITS = 65  # Includes Core (45) + XDR for Endpoints (20)
 TREND_XDR_ADDON_CREDITS = 20
+TREND_ESSENTIALS_CREDITS = TREND_CORE_CREDITS + TREND_XDR_ADDON_CREDITS  # 65 cr
 TREND_PRO_CREDITS = 300  # Includes Essentials + XDR + server IPS/FIM/log/container
 TREND_EMAIL_PRO_CREDITS = 105
 TREND_NET_SENSOR_CREDITS = 12_500  # Per 500 Mbps block / yr
@@ -287,6 +287,9 @@ def round_half_up_int(value: float) -> int:
     """Round a finite float to the nearest integer using half-up semantics."""
     if not math.isfinite(value):
         raise ValueError(f"Expected finite number, got {value!r}")
+    # IEEE-754 doubles at or above 2**53 have no fractional part; avoid Decimal precision overflow.
+    if abs(value) >= 1e16:
+        return int(value)
     return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
@@ -294,7 +297,18 @@ def round_half_up_cents(value: float) -> float:
     """Round a finite float to 2 decimal places using half-up semantics."""
     if not math.isfinite(value):
         raise ValueError(f"Expected finite number, got {value!r}")
-    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    if abs(value) >= 1e16:
+        return float(value)
+    rounded = float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _fmt_rate(value: float, min_decimals: int = 2) -> str:
+    """Format a rate with at least min_decimals places without hiding extra precision."""
+    fixed = f"{value:.{min_decimals}f}"
+    if abs(float(fixed) - value) <= 1e-12:
+        return fixed
+    return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
 def fmt_usd(value: float, cents: bool = False) -> str:
@@ -337,7 +351,11 @@ def split_endpoints(
     _require_finite("ws_ratio", ws_ratio)
     if not (0.0 <= ws_ratio <= 1.0):
         raise ValueError(f"ws_ratio must be in [0.0, 1.0], got {ws_ratio}")
-    ws = round_half_up_int(endpoints * ws_ratio)
+    if ws_ratio == 0.0:
+        return 0, endpoints
+    if ws_ratio == 1.0:
+        return endpoints, 0
+    ws = min(endpoints, max(0, round_half_up_int(endpoints * ws_ratio)))
     srv = endpoints - ws
     return ws, srv
 
@@ -363,6 +381,10 @@ def interpolate_anchor(
         raise ValueError(f"endpoints must be >= 1, got {endpoints}")
     if len(anchors) != len(values) or len(anchors) < 2:
         raise ValueError("anchors and values must share length >= 2")
+    if anchors[0] <= 0:
+        raise ValueError("anchors must be positive")
+    if any(anchors[i] >= anchors[i + 1] for i in range(len(anchors) - 1)):
+        raise ValueError("anchors must be strictly increasing")
 
     if endpoints <= anchors[0]:
         if floor_below_min:
@@ -409,12 +431,15 @@ def optimize_defender_dcu(payg_annual_usd: float) -> DcuPlan:
     max_units = max_dcu // DCU_STEP_UNIT
     max_cost = max_dcu * (1.0 - max_disc)
 
-    # Peel off top-tier 350k blocks when spend exceeds 2x the largest tier so DP stays small
+    # Peel off top-tier 350k blocks using exact integer division so remaining_spend
+    # always stays in [max_dcu, 2 * max_dcu) even above float precision (2**53).
     bulk_top_count = 0
     remaining_spend = payg_annual_usd
     if remaining_spend > 2 * max_dcu:
-        bulk_top_count = int((remaining_spend - max_dcu) // max_dcu)
-        remaining_spend -= bulk_top_count * max_dcu
+        whole = int(math.floor(remaining_spend))
+        frac = remaining_spend - whole
+        bulk_top_count = (whole - max_dcu) // max_dcu
+        remaining_spend = float(whole - bulk_top_count * max_dcu) + frac
 
     # Search up to one largest tier above remaining_spend to allow beneficial over-purchase
     max_search_units = math.ceil(remaining_spend / DCU_STEP_UNIT) + max_units
@@ -590,6 +615,10 @@ def calculate_software_comparison(
     s1_commercial_annual = total_ep * SENTINELONE_COMMERCIAL_ANNUAL
     cs_enterprise_annual = total_ep * CROWDSTRIKE_ENTERPRISE_ANNUAL
 
+    dcu_note = f"Server DCU: {dcu_plan.summary()}. EA discount applied to MDE P2 only."
+    if discount_pct > 0 and defender_dcu_net > (mde_p2_annual + srv_p2_payg_annual) * disc_factor + 1e-6:
+        dcu_note += " EA discount exceeds DCU; PAYG net is lower."
+
     rows = [
         _row(
             f"Microsoft Defender ({workstations:,} MDE P2 + {servers:,} Srv Plan 1)",
@@ -599,12 +628,15 @@ def calculate_software_comparison(
         _row(
             f"Microsoft Defender ({workstations:,} MDE P2 + {servers:,} Srv Plan 2 PAYG)",
             mde_p2_annual + srv_p2_payg_annual,
-            f"Includes {round_half_up_int(free_log_gb_yr):,} GB/yr (~{round_half_up_int(free_log_gb_mo):,} GB/mo) free log ingest.",
+            (
+                f"Includes {round_half_up_int(free_log_gb_yr):,} GB/yr "
+                f"(~{round_half_up_int(free_log_gb_mo):,} GB/mo) free log ingest."
+            ),
         ),
         _row(
             "Microsoft Defender (Plan 2 + Optimal DCU Commit)",
             defender_dcu_list,
-            f"Server DCU: {dcu_plan.summary()}. EA discount applied to MDE P2 only.",
+            dcu_note,
             annual_net_override=defender_dcu_net,
             eff_disc_override=defender_dcu_eff,
         ),
@@ -616,7 +648,7 @@ def calculate_software_comparison(
         _row(
             "TrendAI Vision One (All-Essentials @ 65 cr)",
             trend_all_ess_annual,
-            "65 cr/ep/yr. TippingPoint SMS sync needs >=50 daily reserve credits.",
+            f"65 cr/ep/yr. TippingPoint SMS sync needs >={TREND_SMS_DAILY_RESERVE_CREDITS} daily reserve credits.",
         ),
         _row(
             f"TrendAI Vision One (Full XDR Bundle, {blocks}x 500 Mbps)",
@@ -755,7 +787,7 @@ def calculate_all_in_tco(
             "CrowdStrike Falcon Enterprise",
             cs_h,
             comm_fte,
-            f"{discount_pct:.0f}% lic discount applied{interp_tag}",
+            f"{discount_pct:g}% lic discount applied{interp_tag}",
         ),
         _make(
             "SentinelOne Singularity Complete",
@@ -779,7 +811,7 @@ def calculate_all_in_tco(
             "TrendAI Vision One (Full XDR Bundle)",
             trend_full_h,
             comm_fte,
-            f"{blocks}x 500 Mbps NetSensor/Sandbox blocks{interp_tag}",
+            f"{blocks}x 500 Mbps NetSensor/Sandbox {'block' if blocks == 1 else 'blocks'}{interp_tag}",
         ),
         _make(
             "M365 E5 Full Suite (ref., WS users only)",
@@ -901,7 +933,9 @@ def calculate_llm_monthly_cost(
             if write_multiplier < 0:
                 raise ValueError("write_multiplier must be >= 0")
             w_mult = write_multiplier
-        elif ttl_seconds >= 3_600.0:
+        elif ttl_seconds == 0.0:
+            w_mult = 1.0  # Caching disabled; standard uncached input rate
+        elif ttl_seconds > 300.0:
             w_mult = model.write_mult_1h
         else:
             w_mult = model.write_mult_5m
@@ -1032,16 +1066,27 @@ def render_software_markdown(
     total_ep = workstations + servers
     hours_per_year = hours_per_month * 12.0
     parts = [
-        f"## Software license comparison ({total_ep:,} endpoints: {workstations:,} WS / {servers:,} Srv, {years}-year horizon)",
+        (
+            f"## Software license comparison ({total_ep:,} endpoints: "
+            f"{workstations:,} WS / {servers:,} Srv, {years}-year horizon)"
+        ),
         "",
         (
-            f"Assumptions: {hours_per_month:g} h/mo ({hours_per_year:,.0f} h/yr), 1 email user per workstation, "
-            f"EA discount `{discount_pct:.1f}%`, loaded FTE `{fmt_usd(fte_annual_usd)}/yr`."
+            f"Assumptions: {hours_per_month:g} h/mo ({hours_per_year:,.0f} h/yr), "
+            f"1 email user per workstation, EA discount `{discount_pct:.1f}%`, "
+            f"loaded FTE `{fmt_usd(fte_annual_usd)}/yr`."
         ),
         "",
     ]
     if discount_pct > 0:
-        headers = ["Platform / configuration", "Annual list", f"{years}-yr list", "Annual net", f"{years}-yr net", "Notes"]
+        headers = [
+            "Platform / configuration",
+            "Annual list",
+            f"{years}-yr list",
+            "Annual net",
+            f"{years}-yr net",
+            "Notes",
+        ]
         align = [":---", "---:", "---:", "---:", "---:", ":---"]
         table_rows = [
             [
@@ -1055,7 +1100,12 @@ def render_software_markdown(
             for r in rows
         ]
     else:
-        headers = ["Platform / configuration", "Annual cost", f"{years}-year total", "Critical licensing nuance"]
+        headers = [
+            "Platform / configuration",
+            "Annual cost",
+            f"{years}-year total",
+            "Critical licensing nuance",
+        ]
         align = [":---", "---:", "---:", ":---"]
         table_rows = [
             [
@@ -1071,11 +1121,21 @@ def render_software_markdown(
     parts.extend(
         [
             "",
-            f"### All-in {years}-year TCO at {total_ep:,} endpoints (software/infra + loaded FTE labor)",
+            (
+                f"### All-in {years}-year TCO at {total_ep:,} endpoints "
+                "(software/infra + loaded FTE labor)"
+            ),
             "",
         ]
     )
-    ai_headers = ["Option", "Ops FTE", f"Non-FTE ({years} yr)", f"Labor ({years} yr)", f"All-in ({years} yr)", "Notes"]
+    ai_headers = [
+        "Option",
+        "Ops FTE",
+        f"Non-FTE ({years} yr)",
+        f"Labor ({years} yr)",
+        f"All-in ({years} yr)",
+        "Notes",
+    ]
     ai_align = [":---", "---:", "---:", "---:", "---:", ":---"]
     ai_table = [
         [
@@ -1099,13 +1159,21 @@ def render_scale_matrix_markdown(
     discount_pct: float,
     fte_annual_usd: float,
     matrix_by_scale: dict[int, list[AllInRow]],
+    hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
 ) -> str:
+    if not scales:
+        raise ValueError("scales must be non-empty")
+    ws_pct = round(ws_ratio * 100.0, 4)
+    srv_pct = round((1.0 - ws_ratio) * 100.0, 4)
+    hours_per_year = hours_per_month * 12.0
     parts = [
         f"## Multi-scale {years}-year all-in TCO matrix (USD)",
         "",
         (
-            f"Loaded FTE: `{fmt_usd(fte_annual_usd)}/yr` (`{fmt_usd(fte_annual_usd * years)}`/{years} yr). "
-            f"Workstation mix: `{ws_ratio * 100:.0f}%` WS / `{(1 - ws_ratio) * 100:.0f}%` Srv. "
+            f"Loaded FTE: `{fmt_usd(fte_annual_usd)}/yr` "
+            f"(`{fmt_usd(fte_annual_usd * years)}`/{years} yr). "
+            f"Workstation mix: `{ws_pct:g}%` WS / `{srv_pct:g}%` Srv. "
+            f"Hours: `{hours_per_month:g} h/mo` (`{hours_per_year:,.0f} h/yr`). "
             f"Commercial license discount: `{discount_pct:.1f}%`."
         ),
         "",
@@ -1130,12 +1198,22 @@ def render_scale_matrix_markdown(
         for ep in scales:
             item = matrix_by_scale[ep][idx]
             if option_name.startswith("M365 E5"):
-                all_seat = ep * M365_E5_MONTHLY_PER_USER * 12.0 * years * (1.0 - discount_pct / 100.0)
-                row_cells.append(f"{fmt_usd(item.non_fte_total_usd)} to {fmt_usd(all_seat)} suite lic")
-            else:
-                label = "infra" if "DIY" in option_name else ("non-FTE" if "AegisMesh" in option_name else "lic")
+                all_seat = (
+                    ep * M365_E5_MONTHLY_PER_USER * 12.0 * years * (1.0 - discount_pct / 100.0)
+                )
                 row_cells.append(
-                    f"{fmt_usd(item.non_fte_total_usd)} {label} / **{fmt_usd(item.all_in_total_usd)}**"
+                    f"{fmt_usd(item.non_fte_total_usd)} to {fmt_usd(all_seat)} suite lic"
+                )
+            else:
+                if "DIY" in option_name:
+                    label = "infra"
+                elif "AegisMesh" in option_name:
+                    label = "non-FTE"
+                else:
+                    label = "lic"
+                row_cells.append(
+                    f"{fmt_usd(item.non_fte_total_usd)} {label} / "
+                    f"**{fmt_usd(item.all_in_total_usd)}**"
                 )
         table_rows.append(row_cells)
 
@@ -1143,18 +1221,28 @@ def render_scale_matrix_markdown(
     parts.extend(
         [
             "",
-            "Note: M365 E5 row shows workstation-user count through all-endpoint suite license range (excludes ops labor).",
+            (
+                "Note: M365 E5 row shows workstation-user count through all-endpoint "
+                "suite license range (excludes ops labor)."
+            ),
         ]
     )
     return "\n".join(parts)
 
 
-def render_anfw_markdown(rows: Sequence[AnfwRow], years: int) -> str:
+def render_anfw_markdown(
+    rows: Sequence[AnfwRow],
+    years: int,
+    hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
+) -> str:
     az = rows[0].az_count if rows else 2
     parts = [
-        f"## AWS Network Firewall + Trend Cloud IPS ({az} AZ, {years}-year horizon)",
+        f"## AWS Network Firewall + Trend Cloud IPS ({az} AZ, {hours_per_month:g} h/mo, {years}-year horizon)",
         "",
-        "Rates: `$0.395/hr/AZ` + `$0.065/GB` ANFW + `$0.010/GB` Trend Cloud IPS. NAT GW waiver: `-$0.045/hr/AZ` and `-$0.045/GB`.",
+        (
+            "Rates: `$0.395/hr/AZ` + `$0.065/GB` ANFW + `$0.010/GB` Trend Cloud IPS. "
+            "NAT GW waiver: `-$0.045/hr/AZ` and `-$0.045/GB`."
+        ),
         "",
     ]
     headers = [
@@ -1191,12 +1279,14 @@ def render_llm_markdown(
 ) -> str:
     p_miss_100_5m = poisson_cache_miss_prob(100.0, 300.0) * 100.0
     p_miss_100_1h = poisson_cache_miss_prob(100.0, 3_600.0) * 100.0
+    hi_out_tokens = 4_000 if output_tokens == 1_000 else output_tokens * 4
     parts = [
         "## Tier-B SOC LLM triage monthly costs (Poisson prompt cache)",
         "",
         (
-            f"Per alert: `{prefix_tokens:,}` cached prefix + `{fresh_tokens:,}` fresh input + `{output_tokens:,}` output tokens "
-            f"(`{days_per_month:g}` days/mo). At 100 alerts/day, `P(miss)` is `{p_miss_100_5m:.1f}%` on a 5-min TTL "
+            f"Per alert: `{prefix_tokens:,}` cached prefix + `{fresh_tokens:,}` fresh input + "
+            f"`{output_tokens:,}` output tokens (`{days_per_month:g}` days/mo). "
+            f"At 100 alerts/day, `P(miss)` is `{p_miss_100_5m:.1f}%` on a 5-min TTL "
             f"and `{p_miss_100_1h:.1f}%` on a 1-hour TTL."
         ),
         "",
@@ -1204,13 +1294,24 @@ def render_llm_markdown(
 
     if custom_alerts is not None:
         p_miss = poisson_cache_miss_prob(custom_alerts, custom_ttl) * 100.0
-        headers = ["Model (In/Read/Out $/MTok)", "Naive 100% hit", f"TTL {custom_ttl:g}s (miss {p_miss:.2f}%)", "4x output"]
+        headers = [
+            "Model (In/Read/Out $/MTok)",
+            "Naive 100% hit",
+            f"TTL {custom_ttl:g}s (miss {p_miss:.2f}%)",
+            f"4x output ({hi_out_tokens:,} tok)",
+        ]
         align = [":---", "---:", "---:", "---:"]
         table_rows = []
         for m in LLM_MODELS:
-            naive = calculate_llm_monthly_cost(m, custom_alerts, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-            actual = calculate_llm_monthly_cost(m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-            hi_out = calculate_llm_monthly_cost(m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, output_tokens * 4, days_per_month)
+            naive = calculate_llm_monthly_cost(
+                m, custom_alerts, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            )
+            actual = calculate_llm_monthly_cost(
+                m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            )
+            hi_out = calculate_llm_monthly_cost(
+                m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, hi_out_tokens, days_per_month
+            )
             table_rows.append([
                 f"{m.name} ({m.input_per_mtok:g}/{m.cache_read_per_mtok:g}/{m.output_per_mtok:g})",
                 fmt_usd(naive, True),
@@ -1218,17 +1319,48 @@ def render_llm_markdown(
                 fmt_usd(hi_out, True),
             ])
         _f, _s, casc = calculate_cascade_monthly_cost(
-            custom_alerts, custom_ttl, 0.90, LLM_MODELS[0], LLM_MODELS[3], prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            custom_alerts,
+            custom_ttl,
+            0.90,
+            LLM_MODELS[0],
+            LLM_MODELS[3],
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
         )
         _f4, _s4, casc4 = calculate_cascade_monthly_cost(
-            custom_alerts, custom_ttl, 0.90, LLM_MODELS[0], LLM_MODELS[3], prefix_tokens, fresh_tokens, output_tokens * 4, days_per_month
+            custom_alerts,
+            custom_ttl,
+            0.90,
+            LLM_MODELS[0],
+            LLM_MODELS[3],
+            prefix_tokens,
+            fresh_tokens,
+            hi_out_tokens,
+            days_per_month,
         )
-        fn = calculate_llm_monthly_cost(LLM_MODELS[0], custom_alerts * 0.90, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        sn = calculate_llm_monthly_cost(LLM_MODELS[3], custom_alerts * 0.10, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        cascn = fn + sn
+        fn = calculate_llm_monthly_cost(
+            LLM_MODELS[0],
+            custom_alerts * 0.90,
+            None,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+        )
+        sn = calculate_llm_monthly_cost(
+            LLM_MODELS[3],
+            custom_alerts * 0.10,
+            None,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+        )
         table_rows.append([
             "90% Haiku + 10% Sonnet cascade",
-            fmt_usd(cascn, True),
+            fmt_usd(fn + sn, True),
             f"**{fmt_usd(casc, True)}**",
             fmt_usd(casc4, True),
         ])
@@ -1237,8 +1369,9 @@ def render_llm_markdown(
         parts.append(_md_table(headers, table_rows, align))
         return "\n".join(parts)
 
-    hi_out_tokens = 4_000 if output_tokens == 1_000 else output_tokens * 4
-    out_label = "1k / 4k out" if output_tokens == 1_000 else f"{output_tokens:,} / {hi_out_tokens:,} out"
+    out_label = (
+        "1k / 4k out" if output_tokens == 1_000 else f"{output_tokens:,} / {hi_out_tokens:,} out"
+    )
     headers = [
         "Model (In/Read/Out $/MTok)",
         "100/day naive",
@@ -1250,12 +1383,24 @@ def render_llm_markdown(
     align = [":---", "---:", "---:", "---:", "---:", "---:"]
     table_rows = []
     for m in LLM_MODELS:
-        c100_n = calculate_llm_monthly_cost(m, 100.0, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        c100_5 = calculate_llm_monthly_cost(m, 100.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        c100_1h = calculate_llm_monthly_cost(m, 100.0, 3_600.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        c2500_5 = calculate_llm_monthly_cost(m, 2_500.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        c10k_1k = calculate_llm_monthly_cost(m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month)
-        c10k_4k = calculate_llm_monthly_cost(m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, hi_out_tokens, days_per_month)
+        c100_n = calculate_llm_monthly_cost(
+            m, 100.0, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        )
+        c100_5 = calculate_llm_monthly_cost(
+            m, 100.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        )
+        c100_1h = calculate_llm_monthly_cost(
+            m, 100.0, 3_600.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        )
+        c2500_5 = calculate_llm_monthly_cost(
+            m, 2_500.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        )
+        c10k_1k = calculate_llm_monthly_cost(
+            m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        )
+        c10k_4k = calculate_llm_monthly_cost(
+            m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, hi_out_tokens, days_per_month
+        )
         table_rows.append([
             f"{m.name} ({m.input_per_mtok:g}/{m.cache_read_per_mtok:g}/{m.output_per_mtok:g})",
             fmt_usd(c100_n, True),
@@ -1266,10 +1411,26 @@ def render_llm_markdown(
         ])
 
     _, _, casc_2500_5m = calculate_cascade_monthly_cost(
-        2_500.0, 300.0, 0.90, LLM_MODELS[0], LLM_MODELS[3], prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        2_500.0,
+        300.0,
+        0.90,
+        LLM_MODELS[0],
+        LLM_MODELS[3],
+        prefix_tokens,
+        fresh_tokens,
+        output_tokens,
+        days_per_month,
     )
     _, _, casc_2500_1h = calculate_cascade_monthly_cost(
-        2_500.0, 3_600.0, 0.90, LLM_MODELS[0], LLM_MODELS[3], prefix_tokens, fresh_tokens, output_tokens, days_per_month
+        2_500.0,
+        3_600.0,
+        0.90,
+        LLM_MODELS[0],
+        LLM_MODELS[3],
+        prefix_tokens,
+        fresh_tokens,
+        output_tokens,
+        days_per_month,
     )
     table_rows.append([
         "90% Haiku + 10% Sonnet cascade",
@@ -1289,7 +1450,10 @@ def render_llm_markdown(
         parts.extend(
             [
                 "",
-                "Note: Exact Poisson thinning on both tiers yields $206.15/mo for the 2,500/day 5m TTL cascade ($0.02 above rounding Haiku's 0.04% miss tail to zero).",
+                (
+                    "Note: Exact Poisson thinning on both tiers yields $206.15/mo for the "
+                    "2,500/day 5m TTL cascade ($0.02 above rounding Haiku's 0.04% miss tail to zero)."
+                ),
             ]
         )
     return "\n".join(parts)
@@ -1305,10 +1469,21 @@ def render_gpu_markdown(
     parts = [
         f"## Air-gapped self-hosted vLLM GPU TCO ({years}-year horizon, excl. MLOps SRE)",
         "",
-        f"Power assumptions: `${kwh_rate:.2f}/kWh`, `{pue:.2f} PUE` = `{fmt_usd(usd_per_kw_yr, True)}/kW-yr`.",
+        (
+            f"Power assumptions: `${_fmt_rate(kwh_rate)}/kWh`, "
+            f"`{_fmt_rate(pue)} PUE` = `{fmt_usd(usd_per_kw_yr, True)}/kW-yr`."
+        ),
         "",
     ]
-    headers = ["Cluster", "Models", "Throughput (alerts/min)", "CapEx (est.)", f"Power ({years} yr)", f"Total ({years} yr)", "Amortized / mo"]
+    headers = [
+        "Cluster",
+        "Models",
+        "Throughput (alerts/min)",
+        "CapEx (est.)",
+        f"Power ({years} yr)",
+        f"Total ({years} yr)",
+        "Amortized / mo",
+    ]
     align = [":---", ":---", ":---", "---:", "---:", "---:", "---:"]
     table_rows = [
         [
@@ -1333,6 +1508,11 @@ def _parse_int_csv(raw: str) -> list[int]:
     values = [int(p) for p in parts]
     if any(v < 1 for v in values):
         raise ValueError("All endpoint scale values must be >= 1.")
+    seen: set[int] = set()
+    for v in values:
+        if v in seen:
+            raise ValueError(f"Duplicate endpoint scale value: {v}")
+        seen.add(v)
     return values
 
 
@@ -1341,10 +1521,14 @@ def _parse_float_csv(raw: str) -> list[float]:
     if not parts:
         raise ValueError("Expected at least one numeric value.")
     values = [float(p) for p in parts]
+    seen: set[float] = set()
     for v in values:
         _require_finite("csv_value", v)
         if v < 0:
             raise ValueError(f"Values must be >= 0, got {v}")
+        if v in seen:
+            raise ValueError(f"Duplicate numeric value: {v:g}")
+        seen.add(v)
     return values
 
 
@@ -1352,32 +1536,141 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="AegisMesh v2 reproducible 3-year TCO and Poisson LLM prompt-cache calculator."
     )
-    parser.add_argument("--endpoints", type=int, default=1_000, help="Total endpoints (default: 1000).")
-    parser.add_argument("--ws-ratio", type=float, default=DEFAULT_WS_RATIO, help="Workstation share in [0, 1] (default: 0.80).")
-    parser.add_argument("--workstations", type=int, default=None, help="Explicit workstation count (requires --servers).")
-    parser.add_argument("--servers", type=int, default=None, help="Explicit server count (requires --workstations).")
-    parser.add_argument("--discount", type=float, default=0.0, help="Commercial license EA discount percent in [0, 100] (default: 0).")
-    parser.add_argument("--years", type=int, default=DEFAULT_YEARS, help="Analysis horizon in years (default: 3).")
-    parser.add_argument("--fte-rate", type=float, default=DEFAULT_FTE_ANNUAL_USD, help="Loaded annual FTE cost USD (default: 180000).")
-    parser.add_argument("--net-blocks", type=int, default=None, help="Override TrendAI 500 Mbps NetSensor/Sandbox block count.")
-    parser.add_argument("--scale-matrix", action="store_true", help="Output multi-scale all-in matrix plus ANFW, LLM, and GPU tables.")
-    parser.add_argument("--scales", type=str, default="250,2500,15000", help="Comma-separated endpoint counts for --scale-matrix.")
-    parser.add_argument("--anfw", action="store_true", help="Include AWS Network Firewall + Trend Cloud IPS comparison.")
-    parser.add_argument("--anfw-tb", type=str, default="10,50,100", help="Comma-separated monthly TB volumes for ANFW.")
-    parser.add_argument("--anfw-az", type=int, default=2, help="Availability Zone count for ANFW (default: 2).")
-    parser.add_argument("--hours-per-month", type=float, default=DEFAULT_HOURS_PER_MONTH, help="Hours per month (default: 730).")
-    parser.add_argument("--llm", action="store_true", help="Include Tier-B SOC LLM Poisson prompt-cache table.")
-    parser.add_argument("--alerts-per-day", type=float, default=None, help="Point-estimate alert volume per day for LLM triage.")
-    parser.add_argument("--ttl-seconds", type=float, default=300.0, help="Prompt-cache TTL seconds for --alerts-per-day (default: 300).")
-    parser.add_argument("--prefix-tokens", type=int, default=6_000, help="Cached prefix tokens per alert (default: 6000).")
-    parser.add_argument("--fresh-tokens", type=int, default=2_000, help="Fresh input tokens per alert (default: 2000).")
-    parser.add_argument("--output-tokens", type=int, default=1_000, help="Output tokens per alert (default: 1000).")
-    parser.add_argument("--days-per-month", type=float, default=DEFAULT_DAYS_PER_MONTH, help="Days per month for LLM triage (default: 30).")
-    parser.add_argument("--gpu", action="store_true", help="Include air-gapped self-hosted GPU TCO table.")
-    parser.add_argument("--kwh-rate", type=float, default=DEFAULT_KWH_RATE, help="Electricity rate USD/kWh (default: 0.12).")
-    parser.add_argument("--pue", type=float, default=DEFAULT_PUE, help="Datacenter PUE >= 1.0 (default: 1.4).")
-    parser.add_argument("--all", action="store_true", help="Output all sections (endpoint comparison, scale matrix, ANFW, LLM, GPU).")
-    parser.add_argument("--format", choices=("markdown", "csv", "json"), default="markdown", help="Output format (default: markdown).")
+    parser.add_argument(
+        "--endpoints", type=int, default=None, help="Total endpoints (default: 1000)."
+    )
+    parser.add_argument(
+        "--ws-ratio",
+        type=float,
+        default=DEFAULT_WS_RATIO,
+        help="Workstation share in [0, 1] (default: 0.80).",
+    )
+    parser.add_argument(
+        "--workstations",
+        type=int,
+        default=None,
+        help="Explicit workstation count (requires --servers).",
+    )
+    parser.add_argument(
+        "--servers",
+        type=int,
+        default=None,
+        help="Explicit server count (requires --workstations).",
+    )
+    parser.add_argument(
+        "--discount",
+        type=float,
+        default=0.0,
+        help="Commercial license EA discount percent in [0, 100] (default: 0).",
+    )
+    parser.add_argument(
+        "--years", type=int, default=DEFAULT_YEARS, help="Analysis horizon in years (default: 3)."
+    )
+    parser.add_argument(
+        "--fte-rate",
+        type=float,
+        default=DEFAULT_FTE_ANNUAL_USD,
+        help="Loaded annual FTE cost USD (default: 180000).",
+    )
+    parser.add_argument(
+        "--net-blocks",
+        type=int,
+        default=None,
+        help="Override TrendAI 500 Mbps NetSensor/Sandbox block count.",
+    )
+    parser.add_argument(
+        "--scale-matrix",
+        action="store_true",
+        help="Output multi-scale all-in matrix plus ANFW, LLM, and GPU tables.",
+    )
+    parser.add_argument(
+        "--scales",
+        type=str,
+        default="250,2500,15000",
+        help="Comma-separated unique endpoint counts for --scale-matrix.",
+    )
+    parser.add_argument(
+        "--anfw",
+        action="store_true",
+        help="Include AWS Network Firewall + Trend Cloud IPS comparison.",
+    )
+    parser.add_argument(
+        "--anfw-tb",
+        type=str,
+        default="10,50,100",
+        help="Comma-separated unique monthly TB volumes for ANFW.",
+    )
+    parser.add_argument(
+        "--anfw-az", type=int, default=2, help="Availability Zone count for ANFW (default: 2)."
+    )
+    parser.add_argument(
+        "--hours-per-month",
+        type=float,
+        default=DEFAULT_HOURS_PER_MONTH,
+        help="Hours per month (default: 730).",
+    )
+    parser.add_argument(
+        "--llm", action="store_true", help="Include Tier-B SOC LLM Poisson prompt-cache table."
+    )
+    parser.add_argument(
+        "--alerts-per-day",
+        type=float,
+        default=None,
+        help="Point-estimate alert volume per day for LLM triage.",
+    )
+    parser.add_argument(
+        "--ttl-seconds",
+        type=float,
+        default=300.0,
+        help="Prompt-cache TTL seconds for --alerts-per-day (default: 300).",
+    )
+    parser.add_argument(
+        "--prefix-tokens",
+        type=int,
+        default=6_000,
+        help="Cached prefix tokens per alert (default: 6000).",
+    )
+    parser.add_argument(
+        "--fresh-tokens",
+        type=int,
+        default=2_000,
+        help="Fresh input tokens per alert (default: 2000).",
+    )
+    parser.add_argument(
+        "--output-tokens",
+        type=int,
+        default=1_000,
+        help="Output tokens per alert (default: 1000).",
+    )
+    parser.add_argument(
+        "--days-per-month",
+        type=float,
+        default=DEFAULT_DAYS_PER_MONTH,
+        help="Days per month for LLM triage (default: 30).",
+    )
+    parser.add_argument(
+        "--gpu", action="store_true", help="Include air-gapped self-hosted GPU TCO table."
+    )
+    parser.add_argument(
+        "--kwh-rate",
+        type=float,
+        default=DEFAULT_KWH_RATE,
+        help="Electricity rate USD/kWh (default: 0.12).",
+    )
+    parser.add_argument(
+        "--pue", type=float, default=DEFAULT_PUE, help="Datacenter PUE >= 1.0 (default: 1.4)."
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Output all sections (endpoint comparison, scale matrix, ANFW, LLM, GPU).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("markdown", "csv", "json"),
+        default="markdown",
+        help="Output format (default: markdown).",
+    )
     return parser
 
 
@@ -1386,9 +1679,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        explicit_ws_srv = args.workstations is not None or args.servers is not None
+        explicit_ep = args.endpoints is not None or explicit_ws_srv
+        explicit_sub = (
+            args.scale_matrix
+            or args.anfw
+            or args.llm
+            or args.gpu
+            or args.all
+            or (args.alerts_per_day is not None)
+        )
+        if explicit_ws_srv and args.scale_matrix and not args.all:
+            raise ValueError(
+                "Use --ws-ratio with --scale-matrix, or add --all to include a custom endpoint table."
+            )
+        if explicit_ws_srv and args.endpoints is not None:
+            ws_check, srv_check = split_endpoints(
+                args.endpoints, args.ws_ratio, args.workstations, args.servers
+            )
+            if ws_check + srv_check != args.endpoints:
+                raise ValueError(
+                    f"--endpoints ({args.endpoints}) does not match "
+                    f"--workstations + --servers ({ws_check + srv_check})."
+                )
+
+        endpoints_val = 1_000 if args.endpoints is None else args.endpoints
         hours_per_year = args.hours_per_month * 12.0
-        explicit_sub = args.scale_matrix or args.anfw or args.llm or args.gpu or args.all
-        show_software = args.all or (not explicit_sub)
+        show_software = args.all or explicit_ep or (not explicit_sub)
         show_scale = args.all or args.scale_matrix
         show_anfw = args.all or args.scale_matrix or args.anfw
         show_llm = args.all or args.scale_matrix or args.llm or (args.alerts_per_day is not None)
@@ -1399,12 +1716,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         csv_blocks: list[str] = []
 
         if show_software:
-            ws, srv = split_endpoints(args.endpoints, args.ws_ratio, args.workstations, args.servers)
+            ws, srv = split_endpoints(
+                endpoints_val, args.ws_ratio, args.workstations, args.servers
+            )
             sw_rows, dcu_plan = calculate_software_comparison(
                 ws, srv, args.years, args.discount, hours_per_year, args.net_blocks
             )
             ai_rows = calculate_all_in_tco(
-                ws + srv, args.ws_ratio, ws, srv, args.years, args.discount, args.fte_rate, hours_per_year, args.net_blocks
+                ws + srv,
+                args.ws_ratio,
+                ws,
+                srv,
+                args.years,
+                args.discount,
+                args.fte_rate,
+                hours_per_year,
+                args.net_blocks,
             )
             payload["software_comparison"] = {
                 "endpoints": ws + srv,
@@ -1418,12 +1745,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             md_blocks.append(
                 render_software_markdown(
-                    ws, srv, args.years, args.discount, sw_rows, ai_rows, args.fte_rate, args.hours_per_month
+                    ws,
+                    srv,
+                    args.years,
+                    args.discount,
+                    sw_rows,
+                    ai_rows,
+                    args.fte_rate,
+                    args.hours_per_month,
                 )
             )
             csv_blocks.append(
                 _csv_string(
-                    ["section", "platform", "annual_list_usd", "horizon_list_usd", "annual_net_usd", "horizon_net_usd", "discount_pct", "notes"],
+                    [
+                        "section",
+                        "platform",
+                        "annual_list_usd",
+                        "horizon_list_usd",
+                        "annual_net_usd",
+                        "horizon_net_usd",
+                        "discount_pct",
+                        "notes",
+                    ],
                     [
                         [
                             "software",
@@ -1444,14 +1787,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             scales = _parse_int_csv(args.scales)
             matrix: dict[int, list[AllInRow]] = {
                 ep: calculate_all_in_tco(
-                    ep, args.ws_ratio, None, None, args.years, args.discount, args.fte_rate, hours_per_year, args.net_blocks
+                    ep,
+                    args.ws_ratio,
+                    None,
+                    None,
+                    args.years,
+                    args.discount,
+                    args.fte_rate,
+                    hours_per_year,
+                    args.net_blocks,
                 )
                 for ep in scales
             }
             payload["scale_matrix"] = {
                 str(ep): [asdict(r) for r in rows] for ep, rows in matrix.items()
             }
-            md_blocks.append(render_scale_matrix_markdown(scales, args.ws_ratio, args.years, args.discount, args.fte_rate, matrix))
+            md_blocks.append(
+                render_scale_matrix_markdown(
+                    scales,
+                    args.ws_ratio,
+                    args.years,
+                    args.discount,
+                    args.fte_rate,
+                    matrix,
+                    args.hours_per_month,
+                )
+            )
             csv_rows: list[list[object]] = []
             for ep in scales:
                 for r in matrix[ep]:
@@ -1468,19 +1829,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ])
             csv_blocks.append(
                 _csv_string(
-                    ["section", "endpoints", "workstations", "servers", "option", "ops_fte", "non_fte_usd", "labor_usd", "all_in_usd"],
+                    [
+                        "section",
+                        "endpoints",
+                        "workstations",
+                        "servers",
+                        "option",
+                        "ops_fte",
+                        "non_fte_usd",
+                        "labor_usd",
+                        "all_in_usd",
+                    ],
                     csv_rows,
                 )
             )
 
         if show_anfw:
             tb_vals = _parse_float_csv(args.anfw_tb)
-            anfw_rows = calculate_anfw_comparison(tb_vals, args.anfw_az, args.hours_per_month, args.years)
+            anfw_rows = calculate_anfw_comparison(
+                tb_vals, args.anfw_az, args.hours_per_month, args.years
+            )
             payload["anfw"] = [asdict(r) for r in anfw_rows]
-            md_blocks.append(render_anfw_markdown(anfw_rows, args.years))
+            md_blocks.append(render_anfw_markdown(anfw_rows, args.years, args.hours_per_month))
             csv_blocks.append(
                 _csv_string(
-                    ["section", "monthly_tb", "az_count", "gross_monthly_usd", "gross_horizon_usd", "nat_waiver_monthly_usd", "net_monthly_usd", "net_horizon_usd", "waiver_reduction_pct", "trend_va_monthly_usd"],
+                    [
+                        "section",
+                        "monthly_tb",
+                        "az_count",
+                        "gross_monthly_usd",
+                        "gross_horizon_usd",
+                        "nat_waiver_monthly_usd",
+                        "net_monthly_usd",
+                        "net_horizon_usd",
+                        "waiver_reduction_pct",
+                        "trend_va_monthly_usd",
+                    ],
                     [
                         [
                             "anfw",
@@ -1488,7 +1872,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             r.az_count,
                             f"{r.gross_monthly_usd:.2f}",
                             f"{r.gross_horizon_usd:.2f}",
-                            f"{-r.nat_waiver_monthly_usd:.2f}",
+                            f"{round_half_up_cents(-r.nat_waiver_monthly_usd):.2f}",
                             f"{r.net_monthly_usd:.2f}",
                             f"{r.net_horizon_usd:.2f}",
                             f"{r.waiver_reduction_pct:.2f}",
@@ -1500,73 +1884,272 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if show_llm:
-            llm_entries = []
-            volumes = [args.alerts_per_day] if args.alerts_per_day is not None else [100.0, 2_500.0, 10_000.0]
+            hi_out_tokens = 4_000 if args.output_tokens == 1_000 else args.output_tokens * 4
+            llm_entries: list[dict[str, object]] = []
+            volumes = (
+                [args.alerts_per_day]
+                if args.alerts_per_day is not None
+                else [100.0, 2_500.0, 10_000.0]
+            )
             for vol in volumes:
                 for m in LLM_MODELS:
                     llm_entries.append({
                         "model": m.name,
                         "alerts_per_day": vol,
+                        "output_tokens": args.output_tokens,
+                        "high_output_tokens": hi_out_tokens,
+                        "custom_ttl_seconds": args.ttl_seconds,
                         "naive_monthly_usd": round_half_up_cents(
-                            calculate_llm_monthly_cost(m, vol, None, args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month)
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                None,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                args.output_tokens,
+                                args.days_per_month,
+                            )
                         ),
                         "ttl_5m_monthly_usd": round_half_up_cents(
-                            calculate_llm_monthly_cost(m, vol, 300.0, args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month)
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                300.0,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                args.output_tokens,
+                                args.days_per_month,
+                            )
                         ),
                         "ttl_1h_monthly_usd": round_half_up_cents(
-                            calculate_llm_monthly_cost(m, vol, 3_600.0, args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month)
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                3_600.0,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                args.output_tokens,
+                                args.days_per_month,
+                            )
                         ),
                         "ttl_custom_monthly_usd": round_half_up_cents(
-                            calculate_llm_monthly_cost(m, vol, args.ttl_seconds, args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month)
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                args.ttl_seconds,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                args.output_tokens,
+                                args.days_per_month,
+                            )
                         ),
-                        "ttl_5m_4k_out_monthly_usd": round_half_up_cents(
-                            calculate_llm_monthly_cost(m, vol, 300.0, args.prefix_tokens, args.fresh_tokens, 4_000, args.days_per_month)
+                        "ttl_5m_high_out_monthly_usd": round_half_up_cents(
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                300.0,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                hi_out_tokens,
+                                args.days_per_month,
+                            )
+                        ),
+                        "ttl_custom_high_out_monthly_usd": round_half_up_cents(
+                            calculate_llm_monthly_cost(
+                                m,
+                                vol,
+                                args.ttl_seconds,
+                                args.prefix_tokens,
+                                args.fresh_tokens,
+                                hi_out_tokens,
+                                args.days_per_month,
+                            )
                         ),
                     })
             _, _, c5 = calculate_cascade_monthly_cost(
-                2_500.0, 300.0, 0.90, LLM_MODELS[0], LLM_MODELS[3], args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month
+                2_500.0,
+                300.0,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
             )
             _, _, c1h = calculate_cascade_monthly_cost(
-                2_500.0, 3_600.0, 0.90, LLM_MODELS[0], LLM_MODELS[3], args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month
+                2_500.0,
+                3_600.0,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
             )
-            payload["llm_triage"] = {
+            llm_payload: dict[str, object] = {
                 "models": llm_entries,
                 "cascade_90_10_2500_day_5m_usd": round_half_up_cents(c5),
                 "cascade_90_10_2500_day_1h_usd": round_half_up_cents(c1h),
             }
+            casc_vol = args.alerts_per_day if args.alerts_per_day is not None else 2_500.0
+            casc_naive = calculate_llm_monthly_cost(
+                LLM_MODELS[0],
+                casc_vol * 0.90,
+                None,
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
+            ) + calculate_llm_monthly_cost(
+                LLM_MODELS[3],
+                casc_vol * 0.10,
+                None,
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
+            )
+            _, _, casc_5m = calculate_cascade_monthly_cost(
+                casc_vol,
+                300.0,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
+            )
+            _, _, casc_1h = calculate_cascade_monthly_cost(
+                casc_vol,
+                3_600.0,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
+            )
+            _, _, casc_custom = calculate_cascade_monthly_cost(
+                casc_vol,
+                args.ttl_seconds,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                args.output_tokens,
+                args.days_per_month,
+            )
+            hi_ttl = args.ttl_seconds if args.alerts_per_day is not None else 300.0
+            _, _, casc_hi = calculate_cascade_monthly_cost(
+                casc_vol,
+                hi_ttl,
+                0.90,
+                LLM_MODELS[0],
+                LLM_MODELS[3],
+                args.prefix_tokens,
+                args.fresh_tokens,
+                hi_out_tokens,
+                args.days_per_month,
+            )
+            if args.alerts_per_day is not None:
+                llm_payload["cascade_90_10_custom"] = {
+                    "alerts_per_day": args.alerts_per_day,
+                    "ttl_seconds": args.ttl_seconds,
+                    "output_tokens": args.output_tokens,
+                    "high_output_tokens": hi_out_tokens,
+                    "naive_monthly_usd": round_half_up_cents(casc_naive),
+                    "ttl_custom_monthly_usd": round_half_up_cents(casc_custom),
+                    "ttl_custom_high_out_monthly_usd": round_half_up_cents(casc_hi),
+                }
+            payload["llm_triage"] = llm_payload
             md_blocks.append(
                 render_llm_markdown(
-                    args.prefix_tokens, args.fresh_tokens, args.output_tokens, args.days_per_month, args.alerts_per_day, args.ttl_seconds
+                    args.prefix_tokens,
+                    args.fresh_tokens,
+                    args.output_tokens,
+                    args.days_per_month,
+                    args.alerts_per_day,
+                    args.ttl_seconds,
                 )
             )
+            hi_key = (
+                "ttl_custom_high_out_monthly_usd"
+                if args.alerts_per_day is not None
+                else "ttl_5m_high_out_monthly_usd"
+            )
+            llm_csv_rows: list[list[object]] = [
+                [
+                    "llm",
+                    e["model"],
+                    e["alerts_per_day"],
+                    f"{e['naive_monthly_usd']:.2f}",
+                    f"{e['ttl_5m_monthly_usd']:.2f}",
+                    f"{e['ttl_1h_monthly_usd']:.2f}",
+                    f"{args.ttl_seconds:g}",
+                    f"{e['ttl_custom_monthly_usd']:.2f}",
+                    hi_out_tokens,
+                    f"{e[hi_key]:.2f}",
+                ]
+                for e in llm_entries
+            ]
+            llm_csv_rows.append([
+                "llm",
+                "90% Haiku + 10% Sonnet cascade",
+                casc_vol,
+                f"{round_half_up_cents(casc_naive):.2f}",
+                f"{round_half_up_cents(casc_5m):.2f}",
+                f"{round_half_up_cents(casc_1h):.2f}",
+                f"{args.ttl_seconds:g}",
+                f"{round_half_up_cents(casc_custom):.2f}",
+                hi_out_tokens,
+                f"{round_half_up_cents(casc_hi):.2f}",
+            ])
             csv_blocks.append(
                 _csv_string(
-                    ["section", "model", "alerts_per_day", "naive_monthly_usd", "ttl_5m_monthly_usd", "ttl_1h_monthly_usd", "ttl_5m_4k_out_monthly_usd"],
                     [
-                        [
-                            "llm",
-                            e["model"],
-                            e["alerts_per_day"],
-                            f"{e['naive_monthly_usd']:.2f}",
-                            f"{e['ttl_5m_monthly_usd']:.2f}",
-                            f"{e['ttl_1h_monthly_usd']:.2f}",
-                            f"{e['ttl_5m_4k_out_monthly_usd']:.2f}",
-                        ]
-                        for e in llm_entries
+                        "section",
+                        "model",
+                        "alerts_per_day",
+                        "naive_monthly_usd",
+                        "ttl_5m_monthly_usd",
+                        "ttl_1h_monthly_usd",
+                        "custom_ttl_seconds",
+                        "ttl_custom_monthly_usd",
+                        "high_output_tokens",
+                        "high_out_monthly_usd",
                     ],
+                    llm_csv_rows,
                 )
             )
 
         if show_gpu:
-            usd_kw_yr, gpu_rows = calculate_gpu_tco(args.kwh_rate, args.pue, hours_per_year, args.years)
+            usd_kw_yr, gpu_rows = calculate_gpu_tco(
+                args.kwh_rate, args.pue, hours_per_year, args.years
+            )
             payload["gpu_tco"] = {
                 "usd_per_kw_yr": round_half_up_cents(usd_kw_yr),
                 "rows": [asdict(r) for r in gpu_rows],
             }
-            md_blocks.append(render_gpu_markdown(usd_kw_yr, gpu_rows, args.kwh_rate, args.pue, args.years))
+            md_blocks.append(
+                render_gpu_markdown(usd_kw_yr, gpu_rows, args.kwh_rate, args.pue, args.years)
+            )
             csv_blocks.append(
                 _csv_string(
-                    ["section", "cluster", "ha", "capex_usd", "avg_power_kw", "power_horizon_usd", "total_horizon_usd", "monthly_amortized_usd"],
+                    [
+                        "section",
+                        "cluster",
+                        "ha",
+                        "capex_usd",
+                        "avg_power_kw",
+                        "power_horizon_usd",
+                        "total_horizon_usd",
+                        "monthly_amortized_usd",
+                    ],
                     [
                         [
                             "gpu",
@@ -1590,7 +2173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(json.dumps(payload, indent=2))
         return 0
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
