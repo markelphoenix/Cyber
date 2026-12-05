@@ -11,12 +11,13 @@
 
 Many widely cited open-source security projects use strong network copyleft (`AGPLv3`), source-available (`ELv2` or `SSPL`), or proprietary OEM restrictions (`FoxIO License 1.1`). Embedding those components directly into a commercial SaaS platform, multi-tenant MSP offering, or hardware appliance triggers source-disclosure obligations or breaches vendor license terms.
 
-Four specific license traps affect common IPS and XDR stacks as of December 2026:
+Five specific license traps affect common IPS, XDR, and autonomous validation stacks as of December 2026:
 
 1. **Wazuh 5.0 (`v5.0.0-rc2`, October 30, 2026):** `src/engine/` moved to `AGPL-3.0-or-later`, and `src/shared_modules/` is dual-licensed `GPLv2 OR AGPLv3`. Wazuh 5.0 also has no in-place upgrade path from 4.x.
 2. **Extended `JA4+` fingerprints:** Only the base TLS client `JA4` specification is `BSD-3-Clause`. Extended fingerprints (`JA4S`, `JA4H`, `JA4X`, `JA4L`, `JA4T`, `JA4SSH`, `JA4D`) use `FoxIO License 1.1` (patent pending), which restricts use to internal enterprise SOC deployments and blocks commercial product, SaaS, or MSP embedding without an OEM license.
 3. **Elastic Security and Elastic Defend:** Core Elasticsearch and Kibana added `AGPLv3` in August 2024, but Elastic Security and Defend remain under `ELv2` and proprietary terms. The same restriction caps commercial MSP resale of Security Onion builds that ship Elastic commercial modules.
 4. **NetBird and Tailscale control planes:** NetBird ships a `BSD-3-Clause` client, while its `management/`, `signal/`, `relay/`, and dashboard components use `AGPLv3`. Tailscale ships a `BSD-3-Clause` client and a proprietary closed control plane.
+5. **ARTEX and post-takedown agentic offensive forks:** `ARTEX` (`Autumn-27/ARTEX`, released July 2026 under `AGPL-3.0`, taken down from GitHub in October 2026 after surpassing `12,000` forks) and community continuations such as `ScopeWeaver` carry `AGPL-3.0` network copyleft and fragmented, unsigned post-takedown provenance (see [ADR 0004](0004-continuous-autonomous-validation.md)).
 
 ## Decision
 
@@ -25,7 +26,7 @@ AegisMesh v2 enforces a strict license boundary across its commercial open-core 
 1. **Permissive and file-level weak-copyleft core only.** Core platform code and linked libraries must use `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, or `MPL-2.0`. Edits to existing `MPL-2.0` files (such as `Vector`) remain under `MPL-2.0`.
 2. **Out-of-process isolation for `GPLv2` packet engines.** `Suricata 8` (`GPLv2`) and `Snort 3` (`GPLv2-only`) run as separate OS processes communicating only over IPC, Unix sockets, or `EVE JSON` files. Proprietary code must never link `libsuricata`.
 3. **Commercial ban on source-available and OEM-restricted components.** `JA4+` extended modules (`FoxIO License 1.1`), Elastic Security and Defend (`ELv2` and proprietary), and Intel Hyperscan `v5.5+` (proprietary) are banned from commercial builds. Use base `JA4` (`BSD-3-Clause`), OpenSearch or ClickHouse (`Apache-2.0`), and Vectorscan (`BSD`) instead.
-4. **Exclusion of `AGPLv3` from the commercial core.** `Wazuh 5.0`, modified Elasticsearch or Kibana, `Velociraptor`, and the `NetBird` server plane are excluded from hosted commercial cores unless legal counsel approves an external, unmodified deployment pattern or the customer runs an internal single-tenant SOC deployment.
+4. **Exclusion of `AGPLv3` from the commercial core.** `Wazuh 5.0`, modified Elasticsearch or Kibana, `Velociraptor`, the `NetBird` server plane, and `ARTEX` (including `AGPL-3.0` forks such as `ScopeWeaver`) are excluded from hosted commercial cores unless legal counsel approves an external, unmodified deployment pattern or the customer runs an internal single-tenant SOC deployment (for customer-BYO validation isolation rules, see [ADR 0004](0004-continuous-autonomous-validation.md)).
 5. **Source builds and pinned extensions.** Build `Tenzir` from source to avoid proprietary plugins bundled in prebuilt packages. Pin and build `DuckDB` extensions from source; forbid dynamic runtime installation of third-party community extensions.
 
 ```mermaid
@@ -49,6 +50,7 @@ flowchart LR
         ELAS["Elastic Security / Defend (ELv2)"]
         WAZ["Wazuh 5.0 engine (AGPLv3)"]
         HYP["Hyperscan v5.5+ (Proprietary)"]
+        ARTX["ARTEX / ScopeWeaver (AGPL-3.0)"]
     end
 
     SUR -->|"EVE JSON over IPC (no libsuricata link)"| VEC
@@ -62,7 +64,7 @@ flowchart LR
 
 ## Verified open-source licensing boundary matrix
 
-The table below covers all 22 upstream component entries verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
+The table below covers all 28 upstream component entries verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
 
 | Component | Canonical repo | License | Commercial SaaS or product safe | Key trap or boundary rule |
 | :--- | :--- | :--- | :--- | :--- |
@@ -88,6 +90,14 @@ The table below covers all 22 upstream component entries verified in December 20
 | NetBird | `netbirdio/netbird` | BSD-3 (client) / AGPLv3 (server) | Caution (server) | `management/`, `signal/`, `relay/`, and dashboard code are AGPLv3. |
 | Tailscale | `tailscale/tailscale` | BSD-3 (client) / Proprietary (server) | No (server closed) | Use community Headscale (BSD-3) if self-hosting a Tailscale-compatible control plane. |
 | Sublime Rules, OpenCanary, and LiteLLM | Upstream repos | MIT / BSD-3 / MIT | Yes (core) | The `sublime-platform` self-hosted Docker repo is retired. Sublime operates as commercial cloud with MIT `sublime-rules`. |
+| Firecracker | `firecracker-microvm/firecracker` | Apache-2.0 | Yes | KVM microVM monitor used for cognitive tarpits and per-run autonomous validation isolation ([ADR 0004](0004-continuous-autonomous-validation.md)). |
+| ARTEX and ScopeWeaver | `Autumn-27/ARTEX` *(removed Oct 2026)*; forks | AGPL-3.0 | No (AGPLv3 + provenance) | Excluded from commercial core. Canonical repo deleted Oct 2026 after `> 12,000` forks; unverified mirrors carry supply-chain risk. Internal BYO requires `>= v0.7.1` (`GHSA-9fqx-7xv3-gj58`) in per-run microVM. |
+| MITRE CALDERA | `apache/caldera` *(formerly `mitre/caldera`)* | Apache-2.0 | Yes | Permissive adversary-emulation core. Audit third-party plugins before commercial bundling. |
+| Atomic Red Team | `redcanaryco/atomic-red-team` | MIT | Yes (check trademark) | Permissive atomic test library. Follow Red Canary trademark guidelines when branding commercial offerings. |
+| Strix | `usestrix/strix` | Apache-2.0 | Yes | Permissive agentic validation engine. Run strictly out-of-process in per-run Firecracker microVMs ([ADR 0004](0004-continuous-autonomous-validation.md)). |
+| PentAGI | `vxcontrol/pentagi` | MIT *(source)* + `EULA.md` | Caution (review EULA) | Source is `MIT` (prevails on conflict), while `EULA.md` governs prebuilt Docker images and web UI (authorized testing only; restricts unauthorized resale). Audit bundled scanner tools; `PentAGI Enterprise` is proprietary. |
+
+> **Note on proprietary and unverified validation peers:** Commercial platforms (`NodeZero` by Horizon3.ai, `XBOW`, `Pentera`, `ARTEX PRO`, `PentAGI Enterprise`) operate under proprietary terms and integrate solely as external tenant-licensed APIs ([ADR 0004](0004-continuous-autonomous-validation.md)). Other sibling Agentic Offensive Frameworks (`Cairn`, `HexStrike`, `CyberStrikeAI`) have not been cleared for adapter inclusion; do not bundle or cite unverified license strings without first auditing canonical upstream repositories and counsel sign-off.
 
 ### Additional edge distribution and pattern-matching splits
 
@@ -99,12 +109,13 @@ Three adjacent license splits also constrain appliance builds:
 
 ## Enforcement rules in CI and packaging
 
-When build and POC pipelines are added in future tracks, enforce four automated checks:
+When build and POC pipelines are added in future tracks, enforce five automated checks:
 
 1. Generate an SPDX or CycloneDX SBOM on every container build and reject `AGPL-3.0`, `ELv2`, `SSPL`, or `FoxIO-1.1` packages in the commercial build profile.
 2. Verify via dynamic linker checks (`ldd` or Cargo/Go lockfiles) that no proprietary binary links `libsuricata` or `libhs` (Hyperscan `>=5.5`).
 3. Run `DuckDB` with `allow_community_extensions = false` and `autoinstall_known_extensions = false` in production replay runners.
 4. Keep an explicit feature flag separating internal enterprise SOC builds (where a customer may legally enable `JA4+` under FoxIO License 1.1) from commercial SaaS and MSP distributions.
+5. Require `Sigstore`-signed, digest-pinned rootfs images for Plane 6 validation adapters ([ADR 0004](0004-continuous-autonomous-validation.md)), reject unsigned post-takedown forks, and audit third-party offensive binaries bundled inside runner images.
 
 ## Consequences
 

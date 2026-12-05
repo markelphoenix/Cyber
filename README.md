@@ -1,6 +1,6 @@
 # AegisMesh v2: future-state security architecture and evaluation suite
 
-**AegisMesh v2** is a modular, plug-and-play future-state security design built on a permissive open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, with `GPLv2` Suricata strictly out-of-process) managed by one control plane. It evaluates the December 2026 IPS, XDR, SASE/SSE, CNAPP, NDR, and MDR markets and addresses 2026 to 2035 threats including autonomous AI agents (`MCP` and `A2A`), indirect prompt injection, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum cryptography transitions.
+**AegisMesh v2** is a modular, plug-and-play future-state security design built on a permissive open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, with `GPLv2` Suricata strictly out-of-process) managed by one control plane. It evaluates the December 2026 IPS, XDR, SASE/SSE, CNAPP, NDR, MDR, and continuous autonomous validation markets and addresses 2026 to 2035 threats including autonomous AI agents (`MCP` and `A2A`), weaponized agentic offensive frameworks (`ARTEX`-class AOFs), indirect prompt injection, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum cryptography transitions.
 
 > **Repository scope:** This repository contains **Track A** (architecture, ADRs, compliance mapping, competitive panel playbook, and the reproducible 3-year TCO calculator). **Track B** (the runnable `poc/` Docker Compose stack) is deferred pending a follow-on go/no-go decision.
 
@@ -8,7 +8,7 @@
 
 ## Pick your reading path
 
-- **Startup or product builder:** Review the 22-entry license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
+- **Startup or product builder:** Review the 28-entry license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), the autonomous validation adapter boundary in [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
 - **Enterprise security buyer:** Start with the Day-0 to Day-30 onboarding tracks in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), the zero-outage rollout rules in [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), and run the TCO calculator for your seat count.
 - **Executive or interview panel:** Read [docs/panel-playbook.md](docs/panel-playbook.md) for the verified vendor fact-check audit, 2025 to 2026 M&A board, and Q&A battlecards, alongside [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
@@ -21,7 +21,7 @@
 | **Plane 3** | AI and MCP security gateway (`Agentgateway` HTTP MCP, cross-OS `aegis-mcpd` `stdio` broker incl. WSL2, A2A 1.0, Merkle flight recorder, `L0` to `L4` kill switch) | [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md) |
 | **Plane 4** | Open security data mesh (`Vector` to OCSF v1.9.0 to `DuckDB` Parquet ring / `ClickHouse` / S3 `Iceberg`) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md) |
 | **Plane 5** | Bounded autonomous AI SOC and policy CI/CD (`CaMeL` dual-LLM triage, anti-suppression invariant, 24h OCSF replay simulator, progressive autonomy) | [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md) |
-| **Plane 6** | Exposure, supply chain, PQC, and resilience (reachability CTEM, auto-retiring virtual patches, passive CBOM for FIPS 203 to 207, cross-OS WORM recovery) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/compliance-mapping.md](docs/compliance-mapping.md) |
+| **Plane 6** | Exposure, validation, supply chain, PQC, and resilience (reachability CTEM, per-run `Firecracker` `ValidationRunner` with blind-mode OCSF scoring, auto-retiring virtual patches, passive CBOM for FIPS 203 to 207, cross-OS WORM recovery) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), [docs/compliance-mapping.md](docs/compliance-mapping.md) |
 
 ## Repository layout
 
@@ -35,6 +35,7 @@ docs/
     0001-licensing-boundary.md
     0002-progressive-autonomy.md
     0003-mcp-and-camel-security.md
+    0004-continuous-autonomous-validation.md
   architecture/
     aegismesh-v2.md
   compliance-mapping.md
@@ -45,7 +46,7 @@ tools/
   tco_calculator.py
 ```
 
-Total tracked deliverables: 10 files.
+Total tracked deliverables: 11 files.
 
 ## Quickstart: TCO calculator and tests
 

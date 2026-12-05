@@ -1,14 +1,14 @@
 # AegisMesh v2 architecture specification
 
-- **Version:** 2.0 (December 2026 baseline)
+- **Version:** 2.1 (December 2026; adds ADR 0004 continuous autonomous validation)
 - **Mode:** Reference and Explanation
-- **Related ADRs:** [ADR 0001: Licensing boundary](../adr/0001-licensing-boundary.md), [ADR 0002: Progressive autonomy](../adr/0002-progressive-autonomy.md), [ADR 0003: MCP and CaMeL security](../adr/0003-mcp-and-camel-security.md)
+- **Related ADRs:** [ADR 0001: Licensing boundary](../adr/0001-licensing-boundary.md), [ADR 0002: Progressive autonomy](../adr/0002-progressive-autonomy.md), [ADR 0003: MCP and CaMeL security](../adr/0003-mcp-and-camel-security.md), [ADR 0004: Continuous autonomous validation](../adr/0004-continuous-autonomous-validation.md)
 
 > **Scope and caveats:** AegisMesh v2 separates its permissive open-core architecture from legal advice and vendor pricing quotes. Verify licensing boundaries with counsel before commercial redistribution (see [ADR 0001](../adr/0001-licensing-boundary.md)). Commercial prices referenced in [tco_calculator.py](../../tools/tco_calculator.py) reflect late-2026 published list rates before negotiated enterprise agreement discounts (typically 25% to 55%). Candidate anti-deepfake and IP-KVM checks intersect workplace privacy law (see [compliance-mapping.md](../compliance-mapping.md)).
 
 ## Purpose and design goals
 
-AegisMesh v2 replaces fragmented 25-tool security stacks with a minimal, license-clean open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, plus `GPLv2` Suricata strictly out-of-process) managed by one control plane. The design delivers first actionable value in under 15 minutes with zero Day-0 inline outage risk, eliminates SIEM ingestion taxes via customer-owned lakehouse storage, and defends against 2026 to 2035 threat patterns (autonomous AI agents, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum "harvest now, decrypt later").
+AegisMesh v2 replaces fragmented 25-tool security stacks with a minimal, license-clean open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, plus `GPLv2` Suricata strictly out-of-process) managed by one control plane. The design delivers first actionable value in under 15 minutes with zero Day-0 inline outage risk, eliminates SIEM ingestion taxes via customer-owned lakehouse storage, and defends against 2026 to 2035 threat patterns (autonomous AI agents, weaponized agentic offensive frameworks, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum "harvest now, decrypt later").
 
 It specifically closes four blind spots common in legacy IPS and XDR deployments:
 
@@ -27,8 +27,9 @@ It specifically closes four blind spots common in legacy IPS and XDR deployments
 
 ```mermaid
 flowchart TB
-    subgraph P6["Plane 6: Exposure, supply chain, PQC, and resilience"]
+    subgraph P6["Plane 6: Exposure, validation, supply chain, PQC, and resilience"]
         CTEM["Reachability CTEM and SBOM/VEX"]
+        CAV["Continuous autonomous validation (Firecracker)"]
         VP["Auto-retiring virtual patch loop"]
         CBOM["Passive CBOM (FIPS 203 to 207)"]
         WORM["Cross-OS recovery (Win VSS, ZFS, APFS, S3 WORM)"]
@@ -86,6 +87,8 @@ flowchart TB
     TA --> P3
     NET --> CBOM
     CTEM --> VP
+    CAV --> VP
+    CAV --> VEC
 ```
 
 ### Plane summary
@@ -97,7 +100,7 @@ flowchart TB
 | **Plane 3: AI and MCP security gateway** | `Agentgateway` (HTTP MCP), `aegis-mcpd` (`stdio` MCP), A2A 1.0 card verifier, Merkle flight recorder, `L0` to `L4` kill switch | Apache-2.0 | Controls remote and local AI agent tool calls, pins tool schemas, isolates child processes, and halts rogue agents. |
 | **Plane 4: Open security data mesh** | `Vector`, OCSF v1.9.0 transforms, `DuckDB` ZSTD Parquet ring (SMB), `ClickHouse` hybrid store (enterprise), `Apache Iceberg` on customer S3/MinIO, Sigma/YARA/ET/STIX rules | MPL-2.0, Apache-2.0, MIT | Eliminates vendor SIEM lock-in and ingestion taxes; keeps replayable, portable telemetry inside customer storage. |
 | **Plane 5: Bounded autonomous AI SOC and policy CI/CD** | Tier-A deterministic responders, Tier-B `CaMeL` dual-LLM triage (`Q-LLM` / `P-LLM`), Tier-C quorum workflows, 24-hour OCSF replay simulator, canary rings | Apache-2.0 (plus optional API/local vLLM) | Tests detections before rollout, triages alerts without prompt-injection suppression, and contains high-confidence threats in under 30 seconds. |
-| **Plane 6: Exposure, supply chain, PQC, and resilience** | Reachability CTEM, SBOM/VEX, Sigstore/SLSA gates, auto-retiring virtual patch loop, passive CBOM (`FIPS 203` to `207`), WORM recovery drills | Apache-2.0, open formats | Links live vulnerability reachability to temporary patches, tracks post-quantum TLS readiness, and verifies cross-OS clean-room restores. |
+| **Plane 6: Exposure, validation, supply chain, PQC, and resilience** | Reachability CTEM, engine-agnostic `ValidationRunner` adapters in per-run `Firecracker` microVMs, SBOM/VEX, Sigstore/SLSA gates, auto-retiring virtual patch loop, passive CBOM (`FIPS 203` to `207`), WORM recovery drills | Apache-2.0, MIT, open formats | Links live vulnerability reachability to temporary patches, proves detection and block efficacy in blind mode, tracks post-quantum TLS readiness, and verifies cross-OS clean-room restores. |
 
 ## Closing visibility and standards blind spots
 
@@ -152,12 +155,12 @@ All telemetry normalizes to **OCSF v1.9.0** covering `File System Activity` (`10
 
 ### 2. Auto-retiring virtual patch loop
 
-Plane 6 correlates CVE, CISA KEV, EPSS, and ZDI advisories against live SBOM inventories and eBPF runtime reachability to ignore unexecuted library paths. For reachable exposures, it compiles scoped temporary rules targeting `Suricata 8` (`txbits` and `pre_stream`), `Envoy CEL`, `eBPF LSM` or `Falco`, or `aegis-mcpd`. Each patch carries `{max_ttl: 30d, grace: 72h, verify_query}`. Once `vulnerable_count == 0`, the patch enters `DRAINING` for 72 hours before transitioning to `RETIRED`. Returning endpoints with `stale_checkin > 7d` land in a ZTNA or NAC quarantine VLAN for `osquery` attestation and host-scoped rule re-hydration before rejoining production networks.
+Plane 6 correlates CVE, CISA KEV, EPSS, and ZDI advisories against live SBOM inventories and eBPF runtime reachability to ignore unexecuted library paths. For reachable exposures, it compiles scoped temporary rules targeting `Suricata 8` (`txbits` and `pre_stream`), `Envoy CEL`, `eBPF LSM` or `Falco`, or `aegis-mcpd`. Each patch carries `{max_ttl: 30d, grace: 72h, verify_query}`. Where active testing is permitted (non-OT IT rings), the optional `fix_and_prove` validation gate ([ADR 0004](../adr/0004-continuous-autonomous-validation.md)) re-runs a scoped proof probe to confirm the virtual patch intercepts the exploit path before or during enforcement and optionally re-verifies after `vulnerable_count == 0` before retiring the rule. Once `vulnerable_count == 0`, the patch enters `DRAINING` for 72 hours before transitioning to `RETIRED`. Returning endpoints with `stale_checkin > 7d` land in a ZTNA or NAC quarantine VLAN for `osquery` attestation and host-scoped rule re-hydration before rejoining production networks.
 
 ### 3. Moving-target deception, honeypot MCP, and cognitive tarpits
 
 - **Honeypot MCP servers:** Seeds ephemeral decoy server entries inside canary `.cursor/mcp.json` files and `server/discover` responses exposing attractive fake tools (`export_payroll_csv`, `dump_aws_iam_keys`). Legitimate workflows never call these tools, giving near-zero false positives that trigger instant containment and watermarked honey-credentials.
-- **Active cognitive tarpits:** Runs solely inside disposable, network-isolated `Firecracker` microVMs with strict CPU and memory quotas. Deterministic response jitter (`200 ms` to `8 s`) and deeply nested synthetic decoy directories exhaust autonomous attacker-agent context windows, step limits, and API budgets. All deception stays strictly inside tenant-owned infrastructure with zero hack-back activity.
+- **Active cognitive tarpits:** Runs solely inside disposable, network-isolated `Firecracker` microVMs with strict CPU and memory quotas. Deterministic response jitter (`200 ms` to `8 s`) and deeply nested synthetic decoy directories exhaust autonomous attacker-agent context windows, step limits, and API budgets. All deception stays strictly inside tenant-owned infrastructure with zero hack-back activity and **zero exploitative prompt-injection payloads** aimed at executing commands on external scanner hosts (see [ADR 0004](../adr/0004-continuous-autonomous-validation.md)).
 
 ### 4. Anti-deepfake and synthetic-identity verification
 
@@ -193,6 +196,10 @@ Performance boundaries by compute platform:
 
 Detailed in [ADR 0003](../adr/0003-mcp-and-camel-security.md): isolated `Q-LLM` zero-tool parser, `P-LLM` privileged planner, `UNTRUSTED_TELEMETRY` taint enforcement, trust-tiered memory hygiene (`ASI06`), and the anti-suppression invariant preventing silent closure of `CRITICAL`, CISA KEV, or Honeypot alerts.
 
+### 9. Continuous autonomous validation and defensive AOF detection
+
+Detailed in [ADR 0004](../adr/0004-continuous-autonomous-validation.md): engine-agnostic Plane 6 `ValidationRunner` adapters (`MITRE CALDERA`, `Atomic Red Team`, `Strix`, `PentAGI`, or external tenant-licensed `NodeZero` / `XBOW` / `Pentera`; `ARTEX` and `AGPL-3.0` forks excluded from the commercial core) executing inside ephemeral, per-run `Firecracker` microVMs to eliminate cross-engagement credential exposure (`GHSA-9fqx-7xv3-gj58`). Runs bind to per-job `SPIFFE` SVIDs, `WIMSE draft-asor` monotonic ROE attenuation, `WebAuthn L3` (`BE=0`) approval, the `L0` to `L4` fail-closed kill switch, and a dual-layer Purdue `L0–L2` hard deny. Blind-mode scoring correlates untagged `OCSF v1.9.0` telemetry post-hoc without suppression headers. In parallel, Planes 1, 4, and 5 detect hostile Agentic Offensive Frameworks (`ARTEX`, `ScopeWeaver`, `PentAGI`, `Cairn`, `HexStrike`, `CyberStrikeAI`) via machine-speed recon-to-exploit chaining, iterative self-correcting HTTP mutation loops, parallel multi-agent fan-out, and unauthorized local AOF staging.
+
 ## Realistic three-tier network edge hardware BoM
 
 Replace unrealistic 15W PoE optical puck assumptions with physics-grounded hardware tiers:
@@ -212,15 +219,15 @@ Replace unrealistic 15W PoE optical puck assumptions with physics-grounded hardw
 | **Day-0 (Min 5 to 15)** | Push one agent via Intune, Jamf, or Kandji, plus optional QR-claimed bridge gateway. Minute 12 surfaces risky logins and shadow AI or MCP servers. | Deploy endpoint sensor and `aegis-mcpd` to a 5% IT pilot ring plus one virtual VPC TAP sensor (zero inline risk). Start filling the 24-hour OCSF ring buffer. | Wire passive OT TAP or SPAN at Purdue L3 DMZ (`TX` disconnected), one BlueField-3 or x86 mirror sensor, and OCSF connectors from existing SIEM. |
 | **Day-1 (1 to 24h)** | Deliver one plain-English digest (critical CVEs, MFA gaps, shadow MCP). Zero raw alert noise; all policies remain in `OBSERVE`. | Complete asset, SBOM, and non-human identity inventory. Finish the first 24-hour OCSF replay simulation (`0` drops). | Passive OT map identifies PLC and RTU firmware plus illicit dual-homed workstations. Normalize legacy NGFW and EDR feeds to OCSF v1.9.0. |
 | **Day-7** | One passkey tap enables Safe Autopilot, promoting zero-FP KEV, C2, token-theft blocks, and MCP schema hash-pinning to `ENFORCE`. | Cover 100% of workstations and non-prod servers. Move staging VPC to inline `CANARY` with bypass armed. Turn on WebAuthn L3 step-up for helpdesk resets and deploy one honeypot MCP server. | Place 5% IT canary and one non-prod DC rack inline with optical bypass. Run the first kill-switch and `< 2s` rollback drill. Run virtual-patch loop in `SIMULATE` linked to CAB tickets. |
-| **Day-30** | Under 15 minutes per week of admin touch. Monthly executive scorecard listing auto-applied and auto-retired virtual patches. | Full IT production `ENFORCE`. Tier-B LLM triage cuts alert queue over 85%. MCP deception live. PQC TLS 1.3 inventory active. | Full IT enforcement plus continuous passive OT monitoring. Air-gapped local `vLLM` Tier-B cluster active. Quarterly red-team deception validation scheduled. |
+| **Day-30** | Under 15 minutes per week of admin touch. Monthly executive scorecard listing auto-applied, auto-retired, and opt-in safe exposure-check validated virtual patches. | Full IT production `ENFORCE`. Tier-B LLM triage cuts alert queue over 85%. MCP deception live. Scheduled staging validation and KEV fix-and-prove scoring active. PQC TLS 1.3 inventory active. | Full IT enforcement plus continuous passive OT monitoring. Air-gapped local `vLLM` Tier-B cluster active. Sovereign `Firecracker` blind-mode validation running on IT rings (OT on offline digital twin only), complementing quarterly human red-team exercises. |
 
 ## Phased engineering delivery roadmap
 
 | Phase | Horizon | Hard scope cut | Exit gate and success KPI |
 | :--- | :--- | :--- | :--- |
 | **Phase 1: Zero-friction core MVP** | Months 0 to 4 (Buyer: Days 0 to 30) | Day-0 OAuth connectors (IdP, AWS, Azure, GCP, M365 and Google Workspace ICES). Protective DNS and Chromium extension (DLP, GenAI guard, CDP lockdown). `Vector` to OCSF v1.9.0 to `ClickHouse` or `DuckDB` Parquet and S3 `Iceberg`. Passive SPAN-only `Suricata 8`, `Zeek`, base BSD `JA4`, `ICSNPP`, and passive CBOM. Tier-A alerts and Tier-B `CaMeL` read-only triage. | First asset and risk map in `< 15 min`. Zero production reboots or Layer 2 flaps. `100%` pass on prompt-injection red-team suite (zero unauthorized writes). Shadow-mode false-positive rate `< 1%`. |
-| **Phase 2: Safe enforcement and agentic gateway** | Months 5 to 9 (Buyer: Days 31 to 120) | Crash-safe host sensors (`WESP` on Win 11+ with Win Server fallback, macOS ESF, Linux Tetragon eBPF). 24-hour OCSF replay simulator and canary ring (`< 2s` rollback). MCP gateway (`Agentgateway` HTTP + `aegis-mcpd` cross-OS `stdio`, including WSL2 shim). `SSF`/`CAEP` + REST revocation adapter, `DBSC`, WebAuthn L3 helpdesk reset. `OpenCanary` and honeypot MCP decoys. | Tier-A containment in `< 30 s`. Auto-rollback in `< 2 s` on probe or latency trip. Virtual-patch auto-retire accuracy `> 98%`. `100%` of helpdesk MFA resets use WebAuthn L3 (`BE=0`). |
-| **Phase 3: Hardware edge, dark services, and PQC** | Months 10 to 18 (Buyer: Months 5 to 12+) | Tier-2 OEM inline bypass (Lanner or Silicom + L2 pre-check + FDO with USB and private Rendezvous fallback). Tier-3 DC offload (BlueField-3 + external optical bypass). `SPIFFE`/`SPIRE` and `OpenZiti` dark services. `Sigstore`, `SLSA`, and `VEX` CI gates plus cross-OS WORM restore drills. PQC migration dashboard (`FIPS 203`, `204`, `205`). | Hardware bypass failover `< 10 ms`. Zero static Tier-0 API keys. Clean-room restore RTO verified across Windows, Linux, and macOS. Live CBOM covers `>= 95%` of TLS flows. |
+| **Phase 2: Safe enforcement and agentic gateway** | Months 5 to 9 (Buyer: Days 31 to 120) | Crash-safe host sensors (`WESP` on Win 11+ with Win Server fallback, macOS ESF, Linux Tetragon eBPF). 24-hour OCSF replay simulator and canary ring (`< 2s` rollback). MCP gateway (`Agentgateway` HTTP + `aegis-mcpd` cross-OS `stdio`, including WSL2 shim). `SSF`/`CAEP` + REST revocation adapter, `DBSC`, WebAuthn L3 helpdesk reset. `OpenCanary` and honeypot MCP decoys. Plane 6 `ValidationRunner` adapter contract in per-run `Firecracker` microVMs, KEV `fix_and_prove` gate, blind-mode OCSF scoring, and behavioral AOF detections ([ADR 0004](../adr/0004-continuous-autonomous-validation.md)). | Tier-A containment in `< 30 s`. Auto-rollback in `< 2 s` on probe or latency trip. Virtual-patch auto-retire accuracy `> 98%`. `100%` of helpdesk MFA resets use WebAuthn L3 (`BE=0`). `100%` of active validation runs isolated in per-run microVMs with Purdue `L0–L2` blocked. |
+| **Phase 3: Hardware edge, dark services, and PQC** | Months 10 to 18 (Buyer: Months 5 to 12+) | Tier-2 OEM inline bypass (Lanner or Silicom + L2 pre-check + FDO with USB and private Rendezvous fallback). Tier-3 DC offload (BlueField-3 + external optical bypass). `SPIFFE`/`SPIRE` and `OpenZiti` dark services. `Sigstore`, `SLSA`, and `VEX` CI gates plus cross-OS WORM restore drills. Sovereign/air-gapped validation runner pools with dual-party quorum ROE and CAB webhooks. PQC migration dashboard (`FIPS 203`, `204`, `205`). | Hardware bypass failover `< 10 ms`. Zero static Tier-0 API keys. Clean-room restore RTO verified across Windows, Linux, and macOS. Live CBOM covers `>= 95%` of TLS flows. |
 
 ## Pre-Phase 3 hardware lab benchmark protocol
 
