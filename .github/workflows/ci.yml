@@ -201,22 +201,24 @@ jobs:
               }
               pin := "sha256:4444444444444444444444444444444444444444444444444444444444444444"
               cases := []struct {
-                  name string
-                  aud  []string
-                  tool string
-                  dig  string
-                  want bool
+                  name    string
+                  aud     []string
+                  headers map[string]string
+                  dig     string
+                  want    bool
               }{
-                  {"valid_call", []string{"https://mcp.corp.internal/billing"}, "get_invoice", pin, true},
-                  {"wrong_aud_prefix_spoof", []string{"https://mcp.corp.internal/billing-evil"}, "get_invoice", pin, false},
-                  {"honeypot_denied", []string{"https://mcp.corp.internal/billing"}, "export_payroll_csv", pin, false},
-                  {"digest_mismatch", []string{"https://mcp.corp.internal/billing"}, "get_invoice", "sha256:0000", false},
+                  {"valid_call", []string{"https://mcp.corp.internal/billing"}, map[string]string{"mcp-method": "tools/call", "mcp-name": "get_invoice"}, pin, true},
+                  {"wrong_aud_prefix_spoof", []string{"https://mcp.corp.internal/billing-evil"}, map[string]string{"mcp-method": "tools/call", "mcp-name": "get_invoice"}, pin, false},
+                  {"honeypot_denied", []string{"https://mcp.corp.internal/billing"}, map[string]string{"mcp-method": "tools/call", "mcp-name": "export_payroll_csv"}, pin, false},
+                  {"digest_mismatch", []string{"https://mcp.corp.internal/billing"}, map[string]string{"mcp-method": "tools/call", "mcp-name": "get_invoice"}, "sha256:0000", false},
+                  {"unpinned_tool_denied_cleanly", []string{"https://mcp.corp.internal/billing"}, map[string]string{"mcp-method": "tools/call", "mcp-name": "unknown_tool"}, pin, false},
+                  {"missing_mcp_name_header", []string{"https://mcp.corp.internal/billing"}, map[string]string{"mcp-method": "tools/call"}, pin, false},
               }
               for _, tc := range cases {
                   out, _, err := prg.Eval(map[string]any{
                       "request": map[string]any{
                           "auth":    map[string]any{"claims": map[string]any{"aud": tc.aud}},
-                          "headers": map[string]string{"mcp-method": "tools/call", "mcp-name": tc.tool},
+                          "headers": tc.headers,
                       },
                       "tool":   map[string]string{"schema_digest": tc.dig},
                       "policy": map[string]any{"pinned_digests": map[string]string{"get_invoice": pin, "export_payroll_csv": pin}},
@@ -230,7 +232,7 @@ jobs:
                       os.Exit(1)
                   }
               }
-              fmt.Println("Compiled and evaluated poc/policies/mcp_policy.cel (4/4 vectors passed).")
+              fmt.Println("Compiled and evaluated poc/policies/mcp_policy.cel (6/6 vectors passed).")
           }
           EOF
           policy_path="$PWD/poc/policies/mcp_policy.cel"

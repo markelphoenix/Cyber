@@ -306,7 +306,7 @@ p {
 
 @media (max-width: 960px) {
   .grid-two-wide, .grid-two {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -316,6 +316,7 @@ p {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 1.15rem 1.25rem;
+  min-width: 0;
 }
 
 .card-header {
@@ -971,6 +972,7 @@ textarea {
   flex-direction: column;
   gap: 0.5rem;
   max-width: 380px;
+  pointer-events: none;
 }
 
 .toast {

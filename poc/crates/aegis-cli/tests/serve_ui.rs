@@ -144,6 +144,9 @@ async fn serve_ui_static_assets_are_airgap_safe_strict_csp_and_jargon_free_in_au
     // Avoid untrusted innerHTML interpolation in UI code
     assert!(!js.body.contains("innerHTML"));
 
+    let fav = send_http(addr, "GET", "/favicon.ico", None, &[], "").await;
+    assert_eq!(fav.status_code, 204);
+
     // Verify /api/state autopilot progressive text & card copy pass jargon linter
     let st = send_http(addr, "GET", "/api/state", None, &[], "").await;
     assert_eq!(st.status_code, 200);
@@ -276,12 +279,72 @@ async fn serve_ui_origin_guard_blocks_cross_origin_missing_null_and_port_mismatc
     .await;
     assert_eq!(r_rebind.status_code, 403);
 
+    // 8. Duplicate Origin header -> 403, duplicate Host header -> 400
+    let r_dup_origin = send_http(
+        addr,
+        "POST",
+        "/api/wizard",
+        None,
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &same_origin),
+            ("Origin", "http://evil.example"),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(r_dup_origin.status_code, 403);
+
+    let r_dup_host = send_http(
+        addr,
+        "POST",
+        "/api/wizard",
+        None,
+        &[
+            ("Host", "evil.example"),
+            ("Content-Type", "application/json"),
+            ("Origin", &same_origin),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(r_dup_host.status_code, 400);
+
     // Confirm state was never mutated by any rejected POST
     let st = send_http(addr, "GET", "/api/state", None, &[], "")
         .await
         .json();
     assert_eq!(st["wizard_selection"]["industry"], "saas_startup");
     assert_eq!(st["merkle_summary"]["tree_size"], 2);
+
+    // 9. Canonical default port (:80) and expanded IPv6 loopback normalize cleanly
+    let r_default_port = send_http(
+        addr,
+        "POST",
+        "/api/check-cve",
+        Some("localhost"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "http://localhost:80"),
+        ],
+        r#"{"package":"litellm","version":"1.84.0"}"#,
+    )
+    .await;
+    assert_eq!(r_default_port.status_code, 200);
+
+    let r_ipv6_norm = send_http(
+        addr,
+        "POST",
+        "/api/check-cve",
+        Some("[0:0:0:0:0:0:0:1]:8088"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "http://[::1]:8088"),
+        ],
+        r#"{"package":"litellm","version":"1.84.0"}"#,
+    )
+    .await;
+    assert_eq!(r_ipv6_norm.status_code, 200);
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -649,5 +712,234 @@ async fn serve_ui_wizard_spend_cap_undo_persist_across_restart_and_verify_dual_p
     assert_eq!(u3.status_code, 409);
 
     srv3.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_ui_detects_corrupt_tail_truncation_deletion_live_tamper_and_concurrent_undo() {
+    let dir = fresh_temp_dir("tamper_edges");
+    let (addr, srv) = spawn_ui(dir.clone()).await;
+    let origin = format!("http://{addr}");
+
+    // 1. Concurrent POST burst on same ActionCard: exactly 1 succeeds (200), 5 get 409, +1 Merkle leaf.
+    let mut handles = Vec::new();
+    for i in 0..6usize {
+        let orig = origin.clone();
+        handles.push(tokio::spawn(async move {
+            send_http(
+                addr,
+                "POST",
+                "/api/action-cards/card-2026-12-05-0184/undo",
+                None,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Origin", orig.as_str()),
+                    ("Sec-Fetch-Site", "same-origin"),
+                ],
+                &format!(r#"{{"reason":"concurrent burst {i}"}}"#),
+            )
+            .await
+            .status_code
+        }));
+    }
+    let mut codes = Vec::new();
+    for h in handles {
+        codes.push(h.await.unwrap());
+    }
+    assert_eq!(codes.iter().filter(|&&c| c == 200).count(), 1, "{codes:?}");
+    assert_eq!(codes.iter().filter(|&&c| c == 409).count(), 5, "{codes:?}");
+
+    let post_hdrs = [
+        ("Content-Type", "application/json"),
+        ("Origin", origin.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let merkle_path = dir.join("merkle.ndjson");
+    let good_ndjson = std::fs::read_to_string(&merkle_path).unwrap();
+    let good_lines: Vec<&str> = good_ndjson
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(good_lines.len(), 3);
+
+    // 2. Live on-disk tampering while server is running -> POST /api/merkle/verify detects it (409) & locks appends!
+    std::fs::write(
+        &merkle_path,
+        format!("{good_ndjson}{{corrupt-trailing-json\n"),
+    )
+    .unwrap();
+    let live_ver = send_http(addr, "POST", "/api/merkle/verify", None, &post_hdrs, "{}").await;
+    assert_eq!(live_ver.status_code, 409, "{}", live_ver.body);
+    assert_eq!(live_ver.json()["valid"], false);
+    let h_after = send_http(addr, "GET", "/api/health", None, &[], "")
+        .await
+        .json();
+    assert_eq!(h_after["chain_valid"], false);
+    let u_blocked = send_http(
+        addr,
+        "POST",
+        "/api/action-cards/card-2026-12-05-0185/undo",
+        None,
+        &post_hdrs,
+        r#"{"reason":"must be blocked after live tamper"}"#,
+    )
+    .await;
+    assert_eq!(u_blocked.status_code, 409);
+    srv.abort();
+
+    // 3. Restart with corrupt trailing JSON line -> verify MUST return 409 (NOT 200 on valid 3-line prefix!)
+    let (addr_tail, srv_tail) = spawn_ui(dir.clone()).await;
+    let orig_tail = format!("http://{addr_tail}");
+    let v_tail = send_http(
+        addr_tail,
+        "POST",
+        "/api/merkle/verify",
+        None,
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", orig_tail.as_str()),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(v_tail.status_code, 409, "{}", v_tail.body);
+    srv_tail.abort();
+
+    // 4. Truncated merkle.ndjson (3 -> 2 valid lines) while state.json recorded seq 3 -> MUST detect tamper!
+    std::fs::write(
+        &merkle_path,
+        format!("{}\n{}\n", good_lines[0], good_lines[1]),
+    )
+    .unwrap();
+    let (addr_trunc, srv_trunc) = spawn_ui(dir.clone()).await;
+    let orig_trunc = format!("http://{addr_trunc}");
+    let h_trunc = send_http(addr_trunc, "GET", "/api/health", None, &[], "")
+        .await
+        .json();
+    assert_eq!(h_trunc["chain_valid"], false);
+    let v_trunc = send_http(
+        addr_trunc,
+        "POST",
+        "/api/merkle/verify",
+        None,
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", orig_trunc.as_str()),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(v_trunc.status_code, 409, "{}", v_trunc.body);
+    srv_trunc.abort();
+
+    // 5. Deleted merkle.ndjson while state.json exists with seq 3 -> MUST NOT silently reseed genesis!
+    std::fs::remove_file(&merkle_path).unwrap();
+    let (addr_del, srv_del) = spawn_ui(dir.clone()).await;
+    let orig_del = format!("http://{addr_del}");
+    let h_del = send_http(addr_del, "GET", "/api/health", None, &[], "")
+        .await
+        .json();
+    assert_eq!(h_del["chain_valid"], false);
+    assert!(
+        !merkle_path.exists(),
+        "must not silently recreate merkle.ndjson"
+    );
+    let v_del = send_http(
+        addr_del,
+        "POST",
+        "/api/merkle/verify",
+        None,
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", orig_del.as_str()),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(v_del.status_code, 409, "{}", v_del.body);
+    srv_del.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_ui_compiled_binary_starts_without_stack_overflow_and_refuses_non_loopback() {
+    let mut bin_path = std::env::current_exe().expect("current_exe");
+    bin_path.pop();
+    if bin_path.ends_with("deps") {
+        bin_path.pop();
+    }
+    bin_path.push(if cfg!(windows) {
+        "aegisctl.exe"
+    } else {
+        "aegisctl"
+    });
+    assert!(
+        bin_path.is_file(),
+        "expected compiled aegisctl binary at {}",
+        bin_path.display()
+    );
+
+    // Non-loopback refusal via real CLI binary
+    let refused = tokio::process::Command::new(&bin_path)
+        .args(["serve-ui", "--bind", "0.0.0.0:18099"])
+        .output()
+        .await
+        .expect("run aegisctl non-loopback");
+    assert!(!refused.status.success());
+
+    // Reserve an ephemeral loopback port, release it, then spawn real `aegisctl serve-ui` child process.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let dir = fresh_temp_dir("proc");
+    let mut child = tokio::process::Command::new(&bin_path)
+        .arg("serve-ui")
+        .arg("--bind")
+        .arg(addr.to_string())
+        .arg("--state-dir")
+        .arg(&dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn aegisctl serve-ui");
+
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("aegisctl serve-ui exited prematurely with status {status}");
+        }
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "aegisctl serve-ui did not start listening on {addr}");
+
+    let health = send_http(addr, "GET", "/api/health", None, &[], "").await;
+    assert_eq!(health.status_code, 200);
+    assert_eq!(health.json()["chain_valid"], true);
+
+    let origin = format!("http://{addr}");
+    let undo = send_http(
+        addr,
+        "POST",
+        "/api/action-cards/card-2026-12-05-0184/undo",
+        None,
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        r#"{"reason":"Child process debug stack verification"}"#,
+    )
+    .await;
+    assert_eq!(undo.status_code, 200, "{}", undo.body);
+    assert_eq!(undo.json()["mldsa65_sig_bytes"], 3309);
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

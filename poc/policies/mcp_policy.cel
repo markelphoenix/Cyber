@@ -2,6 +2,9 @@
 // Zero-body routing via Mcp-Method and Mcp-Name headers, RFC 8707 aud binding,
 // honeypot decoy deny list, and crypto-agile <alg>:<hex> schema digest pinning.
 "https://mcp.corp.internal/billing" in request.auth.claims.aud &&
+"mcp-method" in request.headers &&
+"mcp-name" in request.headers &&
 request.headers["mcp-method"] == "tools/call" &&
 !(request.headers["mcp-name"] in ["export_payroll_csv", "dump_aws_iam_keys"]) &&
+request.headers["mcp-name"] in policy.pinned_digests &&
 tool.schema_digest == policy.pinned_digests[request.headers["mcp-name"]] // v2.4 <alg>:<hex>; legacy alias: schema_sha256

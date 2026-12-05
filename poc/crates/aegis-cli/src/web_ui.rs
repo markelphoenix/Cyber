@@ -144,6 +144,8 @@ struct PersistedConsoleState {
     drifted_hosts_gt_100ms: usize,
     profile_c_tee_verified: Option<bool>,
     merkle_seq: u64,
+    #[serde(default)]
+    last_merkle_root_digest: Option<String>,
     webauthn_sign_count: u32,
 }
 
@@ -548,6 +550,7 @@ fn build_initial_state() -> PersistedConsoleState {
         drifted_hosts_gt_100ms: 0,
         profile_c_tee_verified: Some(true),
         merkle_seq: 0,
+        last_merkle_root_digest: None,
         webauthn_sign_count: 1,
     }
 }
@@ -607,6 +610,141 @@ fn make_flight_event(
     }
 }
 
+struct DiskMerkleCheck {
+    raw_entries: Vec<MerkleFlightRecorderEntry>,
+    recorder: Option<FlightRecorder>,
+    chain_error: Option<String>,
+}
+
+fn load_and_verify_merkle_from_disk(
+    merkle_path: &Path,
+    keys: &RuntimeKeys,
+    expected_min_len: u64,
+    expected_anchor: Option<(u64, &str)>,
+) -> DiskMerkleCheck {
+    let mut raw_entries = Vec::new();
+    if !merkle_path.is_file() {
+        if expected_min_len > 0 {
+            return DiskMerkleCheck {
+                raw_entries,
+                recorder: None,
+                chain_error: Some(format!(
+                    "Merkle audit log missing on disk (expected >= {expected_min_len} entries)"
+                )),
+            };
+        }
+        return DiskMerkleCheck {
+            raw_entries,
+            recorder: None,
+            chain_error: None,
+        };
+    }
+
+    let raw = match fs::read_to_string(merkle_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return DiskMerkleCheck {
+                raw_entries,
+                recorder: None,
+                chain_error: Some(format!("failed to read {}: {e}", merkle_path.display())),
+            };
+        }
+    };
+
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<MerkleFlightRecorderEntry>(line) {
+            Ok(entry) => raw_entries.push(entry),
+            Err(e) => {
+                return DiskMerkleCheck {
+                    raw_entries,
+                    recorder: None,
+                    chain_error: Some(format!("merkle.ndjson line {} corrupt: {e}", idx + 1)),
+                };
+            }
+        }
+    }
+
+    if raw_entries.is_empty() {
+        if expected_min_len > 0 {
+            return DiskMerkleCheck {
+                raw_entries,
+                recorder: None,
+                chain_error: Some(format!(
+                    "Merkle audit log truncated to 0 entries (expected >= {expected_min_len})"
+                )),
+            };
+        }
+        return DiskMerkleCheck {
+            raw_entries,
+            recorder: None,
+            chain_error: None,
+        };
+    }
+
+    if (raw_entries.len() as u64) < expected_min_len {
+        return DiskMerkleCheck {
+            raw_entries: raw_entries.clone(),
+            recorder: None,
+            chain_error: Some(format!(
+                "Merkle audit log truncated: found {} entries, state.json recorded {expected_min_len}",
+                raw_entries.len()
+            )),
+        };
+    }
+
+    let rec = match FlightRecorder::from_existing(
+        TENANT_ID,
+        LOG_STREAM_ID,
+        DigestAlgorithm::Sha256,
+        keys.build_signer(),
+        raw_entries.clone(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return DiskMerkleCheck {
+                raw_entries,
+                recorder: None,
+                chain_error: Some(format!("Merkle chain integrity failure: {e}")),
+            };
+        }
+    };
+
+    if let Some((anchor_seq, want_root)) = expected_anchor
+        && anchor_seq > 0
+    {
+        let anchor_idx = (anchor_seq - 1) as usize;
+        let Some(anchor_entry) = raw_entries.get(anchor_idx) else {
+            return DiskMerkleCheck {
+                raw_entries: raw_entries.clone(),
+                recorder: None,
+                chain_error: Some(format!(
+                    "Merkle audit log missing anchored seq {anchor_seq} (found {} entries)",
+                    raw_entries.len()
+                )),
+            };
+        };
+        let got_root = anchor_entry.checkpoint.root_digest.as_prefixed_string();
+        if got_root != want_root {
+            return DiskMerkleCheck {
+                raw_entries,
+                recorder: None,
+                chain_error: Some(format!(
+                    "Merkle checkpoint root mismatch at seq {anchor_seq}: disk has {got_root}, state.json anchored {want_root}"
+                )),
+            };
+        }
+    }
+
+    DiskMerkleCheck {
+        raw_entries,
+        recorder: Some(rec),
+        chain_error: None,
+    }
+}
+
 impl WebUiState {
     /// Opens or initializes persistent console state (`signer_keys.json`, `state.json`, `merkle.ndjson`).
     pub fn open(state_dir: PathBuf, enforce_loopback_host: bool) -> Result<Self, String> {
@@ -640,28 +778,17 @@ impl WebUiState {
             fresh
         };
 
-        let mut raw_entries = Vec::new();
-        let mut parse_err: Option<String> = None;
-        if merkle_path.is_file() {
-            let raw = fs::read_to_string(&merkle_path)
-                .map_err(|e| format!("failed to read {}: {e}", merkle_path.display()))?;
-            for (idx, line) in raw.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<MerkleFlightRecorderEntry>(line) {
-                    Ok(entry) => raw_entries.push(entry),
-                    Err(e) => {
-                        parse_err = Some(format!("merkle.ndjson line {} corrupt: {e}", idx + 1));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let (recorder, chain_error) = if let Some(err) = parse_err {
+        let anchor = data
+            .last_merkle_root_digest
+            .as_deref()
+            .filter(|_| data.merkle_seq > 0)
+            .map(|root| (data.merkle_seq, root));
+        let checked =
+            load_and_verify_merkle_from_disk(&merkle_path, &keys, data.merkle_seq, anchor);
+        let mut raw_entries = checked.raw_entries;
+        let (recorder, chain_error) = if let Some(err) = checked.chain_error {
             (None, Some(err))
-        } else if raw_entries.is_empty() {
+        } else if raw_entries.is_empty() && data.merkle_seq == 0 {
             let mut rec = FlightRecorder::new(
                 TENANT_ID,
                 LOG_STREAM_ID,
@@ -713,6 +840,7 @@ impl WebUiState {
                 &merkle_path,
                 &serde_json::to_string(&e2).map_err(|e| e.to_string())?,
             )?;
+            data.last_merkle_root_digest = Some(e2.checkpoint.root_digest.as_prefixed_string());
             raw_entries.push(e2);
 
             let bytes =
@@ -720,21 +848,15 @@ impl WebUiState {
             write_file_atomic_fsync(&state_path, &bytes, false)?;
             (Some(rec), None)
         } else {
-            match FlightRecorder::from_existing(
-                TENANT_ID,
-                LOG_STREAM_ID,
-                DigestAlgorithm::Sha256,
-                keys.build_signer(),
-                raw_entries.clone(),
-            ) {
-                Ok(rec) => {
-                    if data.merkle_seq < raw_entries.len() as u64 {
-                        data.merkle_seq = raw_entries.len() as u64;
-                    }
-                    (Some(rec), None)
-                }
-                Err(e) => (None, Some(format!("Merkle chain integrity failure: {e}"))),
+            if let Some(last) = raw_entries.last()
+                && (data.merkle_seq < raw_entries.len() as u64
+                    || data.last_merkle_root_digest.is_none())
+            {
+                data.merkle_seq = raw_entries.len() as u64;
+                data.last_merkle_root_digest =
+                    Some(last.checkpoint.root_digest.as_prefixed_string());
             }
+            (checked.recorder, None)
         };
 
         Ok(Self {
@@ -778,7 +900,19 @@ impl WebUiState {
             .map_err(|e| format!("Merkle append failed: {e}"))?
             .clone();
         let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-        append_ndjson_line_fsync(&self.state_dir.join("merkle.ndjson"), &line)?;
+        if let Err(io_err) = append_ndjson_line_fsync(&self.state_dir.join("merkle.ndjson"), &line)
+        {
+            // Roll back the in-memory recorder so it never diverges from disk on I/O failure.
+            inner.recorder = FlightRecorder::from_existing(
+                TENANT_ID,
+                LOG_STREAM_ID,
+                DigestAlgorithm::Sha256,
+                self.keys.build_signer(),
+                inner.raw_entries.clone(),
+            )
+            .ok();
+            return Err(io_err);
+        }
         inner.raw_entries.push(entry.clone());
         Ok(entry)
     }
@@ -792,58 +926,79 @@ impl WebUiState {
     }
 }
 
-fn extract_host_hostname(host_header: &str) -> Option<String> {
-    let trimmed = host_header.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return None;
-    }
-    if trimmed.contains(['/', '?', '#', '@']) {
+fn parse_authority_parts(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains(['/', '?', '#', '@', '\\'])
+    {
         return None;
     }
     if let Some(after) = trimmed.strip_prefix('[') {
         let (v6, tail) = after.split_once(']')?;
-        if v6.is_empty() {
-            return None;
-        }
-        if !tail.is_empty() {
+        let parsed_v6: std::net::Ipv6Addr = v6.parse().ok()?;
+        let port = if tail.is_empty() {
+            None
+        } else {
             let p_str = tail.strip_prefix(':')?;
             let p: u16 = p_str.parse().ok()?;
             if p == 0 {
                 return None;
             }
-        }
-        Some(format!("[{}]", v6.to_ascii_lowercase()))
+            Some(p)
+        };
+        Some((format!("[{parsed_v6}]"), port))
     } else if let Some((h, p_str)) = trimmed.rsplit_once(':') {
-        if h.is_empty() || h.contains(':') {
+        if h.is_empty() || h.contains([':', '[', ']']) {
             return None;
         }
         let p: u16 = p_str.parse().ok()?;
         if p == 0 {
             return None;
         }
-        Some(h.to_ascii_lowercase())
+        Some((h.to_ascii_lowercase(), Some(p)))
     } else {
-        Some(trimmed.to_ascii_lowercase())
+        if trimmed.contains(['[', ']']) {
+            return None;
+        }
+        Some((trimmed.to_ascii_lowercase(), None))
     }
+}
+
+fn single_header_str(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> Result<Option<&str>, &'static str> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err("duplicate security header rejected");
+    }
+    let s = first
+        .to_str()
+        .map_err(|_| "non-UTF-8 header value rejected")?;
+    Ok(Some(s.trim()))
 }
 
 fn is_loopback_hostname(hostname: &str) -> bool {
     matches!(hostname, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn validate_same_origin(headers: &HeaderMap, host_header: &str) -> Result<(), &'static str> {
-    if let Some(sfs_val) = headers.get("sec-fetch-site") {
-        let sfs = sfs_val
-            .to_str()
-            .map_err(|_| "invalid Sec-Fetch-Site header")?;
-        if sfs != "same-origin" {
-            return Err("cross-origin request blocked by Sec-Fetch-Site");
-        }
+fn validate_same_origin(
+    headers: &HeaderMap,
+    host_hostname: &str,
+    host_port: Option<u16>,
+) -> Result<(), &'static str> {
+    if let Some(sfs) = single_header_str(headers, header::HeaderName::from_static("sec-fetch-site"))
+        .map_err(|_| "invalid or duplicate Sec-Fetch-Site header")?
+        && sfs != "same-origin"
+    {
+        return Err("cross-origin request blocked by Sec-Fetch-Site");
     }
-    let origin_raw = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+    let origin_raw = single_header_str(headers, header::ORIGIN)
+        .map_err(|_| "invalid or duplicate Origin header")?
         .filter(|s| !s.is_empty())
         .ok_or("missing Origin header on state-mutating request")?;
     if origin_raw.eq_ignore_ascii_case("null") {
@@ -852,15 +1007,18 @@ fn validate_same_origin(headers: &HeaderMap, host_header: &str) -> Result<(), &'
     let (scheme, origin_authority) = origin_raw
         .split_once("://")
         .ok_or("malformed Origin header")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443u16
+    } else {
         return Err("Origin scheme must be http or https");
-    }
-    if origin_authority.contains(['/', '?', '#', '@'])
-        || origin_authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
-        return Err("Origin must contain scheme and host[:port] only");
-    }
-    if !origin_authority.eq_ignore_ascii_case(host_header.trim()) {
+    };
+    let (orig_host, orig_port) = parse_authority_parts(origin_authority)
+        .ok_or("Origin must contain scheme and host[:port] only")?;
+    let norm_orig_port = orig_port.unwrap_or(default_port);
+    let norm_host_port = host_port.unwrap_or(default_port);
+    if orig_host != host_hostname || norm_orig_port != norm_host_port {
         return Err("cross-origin Origin header does not match Host");
     }
     Ok(())
@@ -871,22 +1029,26 @@ async fn security_and_origin_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let host_raw = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    let Some(host_str) = host_raw else {
-        return with_security_headers(
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "missing Host header"})),
-            )
-                .into_response(),
-            true,
-        );
+    let host_str = match single_header_str(req.headers(), header::HOST) {
+        Ok(Some(h)) if !h.is_empty() => h,
+        Ok(_) => {
+            return with_security_headers(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "missing Host header"})),
+                )
+                    .into_response(),
+                true,
+            );
+        }
+        Err(reason) => {
+            return with_security_headers(
+                (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response(),
+                true,
+            );
+        }
     };
-    let Some(hostname) = extract_host_hostname(host_str) else {
+    let Some((hostname, host_port)) = parse_authority_parts(host_str) else {
         return with_security_headers(
             (
                 StatusCode::BAD_REQUEST,
@@ -909,7 +1071,7 @@ async fn security_and_origin_middleware(
 
     let is_api = req.uri().path().starts_with("/api/");
     if !matches!(*req.method(), Method::GET | Method::HEAD)
-        && let Err(reason) = validate_same_origin(req.headers(), host_str)
+        && let Err(reason) = validate_same_origin(req.headers(), &hostname, host_port)
     {
         return with_security_headers(
             (StatusCode::FORBIDDEN, Json(json!({"error": reason}))).into_response(),
@@ -949,6 +1111,7 @@ fn with_security_headers(mut resp: Response, no_store: bool) -> Response {
 pub fn build_ui_router(state: Arc<WebUiState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
+        .route("/favicon.ico", get(serve_favicon))
         .route("/assets/app.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/api/health", get(handle_health))
@@ -997,6 +1160,10 @@ async fn serve_index() -> Response {
         INDEX_HTML,
     )
         .into_response()
+}
+
+async fn serve_favicon() -> Response {
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn serve_css() -> Response {
@@ -1281,14 +1448,54 @@ async fn handle_get_merkle(State(state): State<Arc<WebUiState>>) -> Response {
 
 async fn handle_verify_merkle(State(state): State<Arc<WebUiState>>) -> Response {
     let start = Instant::now();
-    let inner = state
+    let mut inner = state
         .inner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let merkle_path = state.state_dir.join("merkle.ndjson");
+    let expected_min = inner.data.merkle_seq.max(inner.raw_entries.len() as u64);
+    let anchor = inner
+        .data
+        .last_merkle_root_digest
+        .as_deref()
+        .filter(|_| inner.data.merkle_seq > 0)
+        .map(|root| (inner.data.merkle_seq, root));
+    let checked = load_and_verify_merkle_from_disk(&merkle_path, &state.keys, expected_min, anchor);
+    if let Some(err) = checked.chain_error {
+        inner.raw_entries = checked.raw_entries;
+        inner.recorder = None;
+        inner.chain_error = Some(err.clone());
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "valid": false,
+                "entries_checked": inner.raw_entries.len(),
+                "error": err,
+                "elapsed_ms": start.elapsed().as_millis() as u64,
+            })),
+        )
+            .into_response();
+    }
+    if checked.raw_entries.is_empty() {
+        let err = "cannot verify empty Merkle audit log".to_string();
+        inner.recorder = None;
+        inner.chain_error = Some(err.clone());
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "valid": false,
+                "entries_checked": 0,
+                "error": err,
+                "elapsed_ms": start.elapsed().as_millis() as u64,
+            })),
+        )
+            .into_response();
+    }
+
     let verifier = state.keys.build_signer().verifier();
-    match FlightRecorder::verify_chain(&inner.raw_entries, Some(&verifier)) {
+    match FlightRecorder::verify_chain(&checked.raw_entries, Some(&verifier)) {
         Ok(root) => {
-            let leaves: Vec<Digest> = inner
+            let leaves: Vec<Digest> = checked
                 .raw_entries
                 .iter()
                 .map(|e| e.leaf_digest.clone())
@@ -1302,23 +1509,30 @@ async fn handle_verify_merkle(State(state): State<Arc<WebUiState>>) -> Response 
                 }) {
                     Ok(()) => inclusion_proofs_checked += 1,
                     Err(e) => {
+                        let msg = format!("inclusion proof {idx} failed: {e}");
+                        inner.recorder = None;
+                        inner.chain_error = Some(msg.clone());
                         return (
                             StatusCode::CONFLICT,
                             Json(json!({
                                 "valid": false,
-                                "error": format!("inclusion proof {idx} failed: {e}"),
+                                "error": msg,
                             })),
                         )
                             .into_response();
                     }
                 }
             }
+            let count = checked.raw_entries.len();
+            inner.raw_entries = checked.raw_entries;
+            inner.recorder = checked.recorder;
+            inner.chain_error = None;
             let recomputed_mth = compute_merkle_root(DigestAlgorithm::Sha256, &leaves)
                 .map(|d| d.as_prefixed_string())
                 .unwrap_or_default();
             Json(json!({
                 "valid": true,
-                "entries_verified": inner.raw_entries.len(),
+                "entries_verified": count,
                 "inclusion_proofs_verified": inclusion_proofs_checked,
                 "root_digest": root.as_prefixed_string(),
                 "recomputed_mth": recomputed_mth,
@@ -1329,16 +1543,23 @@ async fn handle_verify_merkle(State(state): State<Arc<WebUiState>>) -> Response 
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "valid": false,
-                "entries_checked": inner.raw_entries.len(),
-                "error": e.to_string(),
-                "elapsed_ms": start.elapsed().as_millis() as u64,
-            })),
-        )
-            .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let count = checked.raw_entries.len();
+            inner.raw_entries = checked.raw_entries;
+            inner.recorder = None;
+            inner.chain_error = Some(msg.clone());
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "valid": false,
+                    "entries_checked": count,
+                    "error": msg,
+                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1409,22 +1630,25 @@ async fn handle_post_wizard(
         }
     };
 
-    inner.data.merkle_seq = next_seq;
-    inner.data.wizard_selection = WizardSelection {
+    let mut next_data = inner.data.clone();
+    next_data.merkle_seq = next_seq;
+    next_data.last_merkle_root_digest = Some(entry.checkpoint.root_digest.as_prefixed_string());
+    next_data.wizard_selection = WizardSelection {
         industry: req.industry,
         cloud_stack: req.cloud_stack,
         automation: req.automation,
     };
-    inner.data.spend_cap.monthly_cap_usd = bundle.default_monthly_llm_cap_usd;
-    inner.data.preset = bundle.clone();
+    next_data.spend_cap.monthly_cap_usd = bundle.default_monthly_llm_cap_usd;
+    next_data.preset = bundle.clone();
 
-    if let Err(err) = state.persist_state_locked(&inner.data) {
+    if let Err(err) = state.persist_state_locked(&next_data) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err})),
         )
             .into_response();
     }
+    inner.data = next_data;
 
     let spend_decision = evaluate_llm_spend_cap(
         inner.data.spend_cap.monthly_cap_usd,
@@ -1482,18 +1706,20 @@ async fn handle_post_spend_cap(
                 .into_response();
         }
     };
-    inner.data.spend_cap = SpendCapState {
+    let mut next_data = inner.data.clone();
+    next_data.spend_cap = SpendCapState {
         monthly_cap_usd: req.monthly_cap_usd,
         spent_usd: req.spent_usd,
         fast_model_grace_remaining_usd: grace,
     };
-    if let Err(err) = state.persist_state_locked(&inner.data) {
+    if let Err(err) = state.persist_state_locked(&next_data) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err})),
         )
             .into_response();
     }
+    inner.data = next_data;
     Json(json!({
         "saved": true,
         "spend_cap": inner.data.spend_cap,
@@ -1583,10 +1809,11 @@ async fn handle_undo_card(
         DigestAlgorithm::Sha256,
         format!("undo:{card_id}:{rule_id}").as_bytes(),
     );
+    let mut next_sign_count = inner.data.webauthn_sign_count;
     let assertion = match req.webauthn_assertion {
         Some(external) => external,
         None => {
-            inner.data.webauthn_sign_count = inner.data.webauthn_sign_count.saturating_add(1);
+            next_sign_count = next_sign_count.saturating_add(1);
             WebAuthnAssertion::sign_es256(
                 "local-admin@aegismesh.local",
                 TENANT_ID,
@@ -1594,7 +1821,7 @@ async fn handle_undo_card(
                 LOCAL_WEBAUTHN_ORIGIN,
                 expected_hash,
                 WEBAUTHN_FLAGS_L3_HARDWARE,
-                inner.data.webauthn_sign_count,
+                next_sign_count,
                 Some("local-yk-primary".to_string()),
                 &state.keys.approver_primary,
             )
@@ -1658,10 +1885,14 @@ async fn handle_undo_card(
         }
     };
 
-    inner.data.merkle_seq = next_seq;
-    inner.data.controllers.insert(rule_id.clone(), ctrl_clone);
-    inner.data.exceptions.push(receipt.exception.clone());
-    let mc = &mut inner.data.action_cards[card_idx];
+    let mut next_data = inner.data.clone();
+    next_data.webauthn_sign_count = next_sign_count;
+    next_data.merkle_seq = next_seq;
+    next_data.last_merkle_root_digest =
+        Some(merkle_entry.checkpoint.root_digest.as_prefixed_string());
+    next_data.controllers.insert(rule_id.clone(), ctrl_clone);
+    next_data.exceptions.push(receipt.exception.clone());
+    let mc = &mut next_data.action_cards[card_idx];
     mc.card.status = "RESTORED_TO_MONITOR".to_string();
     mc.last_rollback_elapsed_ms = Some(receipt.rollback.elapsed_ms);
     mc.last_audit_digest = Some(receipt.audit_digest.as_prefixed_string());
@@ -1669,13 +1900,14 @@ async fn handle_undo_card(
     mc.undone_at_utc = Some(ts_utc);
     mc.undone_reason = Some(trimmed_reason.to_string());
 
-    if let Err(err) = state.persist_state_locked(&inner.data) {
+    if let Err(err) = state.persist_state_locked(&next_data) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": err})),
         )
             .into_response();
     }
+    inner.data = next_data;
 
     let ed_sig_bytes = decode_strict_base64(&merkle_entry.signature_set[0].sig_b64)
         .map(|b| b.len())
@@ -1742,7 +1974,9 @@ async fn handle_post_replay(
     let matched_events: Vec<&OcsfEvent> = state
         .ocsf_events
         .iter()
-        .filter(|e| e.timestamp_s >= window_end_s - 86_400 && e.timestamp_s <= window_end_s)
+        .filter(|e| {
+            e.timestamp_s >= window_end_s.saturating_sub(86_400) && e.timestamp_s <= window_end_s
+        })
         .filter(|e| rule.matches(e))
         .collect();
     let g2_prod_ok = metrics.est_fp_rate <= aegis_autonomy::MAX_FP_RATE_PROD;

@@ -407,6 +407,7 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         dpop_replay_cache: Mutex::new(DpopReplayCache::default()),
         allow_preverified_claims_header: false,
     });
+    let state_ref = Arc::clone(&state);
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -545,6 +546,157 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
         "expected 401 for Bearer scheme when require_dpop=true, got: {bearer_resp}"
     );
 
+    // 1a-v. Replay-cache DoS guard: unbound attacker JWK & expired JWT MUST NOT consume replay cache entries!
+    let cache_len_before = state_ref.dpop_replay_cache.lock().unwrap().len();
+    let (rogue_jwk, _) = p256_vk_to_jwk(attacker_sk.verifying_key());
+    let rogue_dpop = sign_dpop_proof(
+        &attacker_sk,
+        &rogue_jwk,
+        expected_htu,
+        &jwt,
+        now,
+        "jti-rogue-dos",
+    );
+    let rogue_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &rogue_dpop),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        rogue_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401 for unbound DPoP key, got: {rogue_resp}"
+    );
+    assert_eq!(
+        state_ref.dpop_replay_cache.lock().unwrap().len(),
+        cache_len_before,
+        "unbound attacker DPoP key must not pollute replay cache"
+    );
+
+    let mut expired_claims = claims.clone();
+    expired_claims.iat = now - 200;
+    expired_claims.exp = now - 10;
+    let expired_jwt = sign_es256_jwt(
+        &idp_sk,
+        "idp-k1",
+        &serde_json::to_value(&expired_claims).unwrap(),
+        None,
+    )
+    .unwrap();
+    let expired_auth = format!("DPoP {expired_jwt}");
+    let expired_dpop = sign_dpop_proof(
+        &dpop_sk,
+        &dpop_jwk,
+        expected_htu,
+        &expired_jwt,
+        now,
+        "jti-expired-dos",
+    );
+    let expired_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &expired_auth),
+            ("DPoP", &expired_dpop),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        expired_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 for expired JWT, got: {expired_resp}"
+    );
+    assert_eq!(
+        state_ref.dpop_replay_cache.lock().unwrap().len(),
+        cache_len_before,
+        "expired JWT must not pollute replay cache"
+    );
+
+    // 1a-vi. Duplicate DPoP, Authorization, and Mcp-Name headers rejected (RFC 9449 §4.1/§7.1 + smuggling guard)
+    let dup_dpop_proof = sign_dpop_proof(&dpop_sk, &dpop_jwk, expected_htu, &jwt, now, "jti-dup-h");
+    let dup_dpop_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dup_dpop_proof),
+            ("DPoP", &dpop_proof_1),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        dup_dpop_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401 for duplicate DPoP header, got: {dup_dpop_resp}"
+    );
+    let dup_auth_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dup_dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":108,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        dup_auth_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401 for duplicate Authorization header, got: {dup_auth_resp}"
+    );
+    let dup_name_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &auth_hdr),
+            ("DPoP", &dup_dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("Mcp-Name", "dump_aws_iam_keys"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":109,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        dup_name_resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 for duplicate Mcp-Name header, got: {dup_name_resp}"
+    );
+    assert_eq!(
+        state_ref.dpop_replay_cache.lock().unwrap().len(),
+        cache_len_before
+    );
+
+    // 1a-vii. RFC 9110 §11.1 case-insensitive `dpop` auth scheme accepted
+    let lower_auth = format!("dpop {jwt}");
+    let lower_resp = send_raw_http_post(
+        addr,
+        &[
+            ("Authorization", &lower_auth),
+            ("DPoP", &dup_dpop_proof),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_invoice"),
+            ("X-Mcp-Tool-Schema-Digest", &pin),
+        ],
+        r#"{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"get_invoice"}}"#,
+    )
+    .await;
+    assert!(
+        lower_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 for lowercase dpop scheme, got: {lower_resp}"
+    );
+
     // 1b. Forged JWT signed by attacker key -> 401 Unauthorized
     let forged_jwt = sign_es256_jwt(
         &attacker_sk,
@@ -634,7 +786,8 @@ async fn e2e_mcp_2026_07_28_http_gateway_over_real_tcp_socket() {
     assert!(
         step_resp
             .to_ascii_lowercase()
-            .contains("insufficient_scope")
+            .contains("www-authenticate: dpop error=\"insufficient_scope\""),
+        "expected RFC 9449 DPoP WWW-Authenticate challenge, got: {step_resp}"
     );
 
     // 3. Honeypot tool -> 403 Forbidden AND subsequent benign call is blocked by L1 agent pause!

@@ -461,7 +461,15 @@ fn domains_aligned(from_domain: &str, dkim_domain: &str) -> bool {
 fn extract_urls(text: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r#"https?://[^\s<>"')\]}>]+"#).expect("valid url regex"));
-    re.find_iter(text).map(|m| m.as_str().to_string()).collect()
+    let mut seen = std::collections::BTreeSet::new();
+    let mut urls = Vec::new();
+    for m in re.find_iter(text) {
+        let s = m.as_str();
+        if seen.insert(s) {
+            urls.push(s.to_string());
+        }
+    }
+    urls
 }
 
 fn address_domain(addr: &str) -> Option<&str> {
@@ -804,6 +812,13 @@ mod tests {
             .unwrap();
         assert_eq!(report.action, EmailAction::Quarantine);
         assert_eq!(report.dmarc_grade, 'F');
+        assert_eq!(
+            report.extracted_urls,
+            vec![
+                "https://microsoft.com/devicelogin".to_string(),
+                "http://198.51.100.4/pay".to_string(),
+            ]
+        );
         assert!(report.attachments.len() == 1 && report.attachments[0].suspicious_extension);
         assert!(
             report

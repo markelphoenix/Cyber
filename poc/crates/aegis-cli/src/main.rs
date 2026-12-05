@@ -339,14 +339,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state_dir,
             allow_non_loopback,
         } => {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(aegis_cli::web_ui::run_serve_ui(
-                &bind,
-                state_dir,
-                allow_non_loopback,
-            ))?;
+            // Windows MSVC main threads default to a 1 MiB stack; debug builds running
+            // `fips204::ml_dsa_65` + Draft 2020-12 `jsonschema` inside async futures overflow 1 MiB.
+            const UI_STACK_BYTES: usize = 8 * 1024 * 1024;
+            let handle = std::thread::Builder::new()
+                .name("aegis-ui".to_string())
+                .stack_size(UI_STACK_BYTES)
+                .spawn(move || -> Result<(), String> {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .thread_stack_size(UI_STACK_BYTES)
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    rt.block_on(aegis_cli::web_ui::run_serve_ui(
+                        &bind,
+                        state_dir,
+                        allow_non_loopback,
+                    ))
+                    .map_err(|e| e.to_string())
+                })?;
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => return Err(msg.into()),
+                Err(_) => return Err("serve-ui thread panicked".into()),
+            }
         }
         Commands::Demo => {
             let mut tok = TicketPiiTokenizer::new();

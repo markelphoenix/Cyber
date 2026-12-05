@@ -434,6 +434,10 @@ pub const WEBAUTHN_FLAG_UV: u8 = 0x04;
 pub const WEBAUTHN_FLAG_BE: u8 = 0x08;
 /// W3C WebAuthn §6.1 `authenticatorData` flag bit: Backup State (`BS`). Must be `0` for non-synced keys.
 pub const WEBAUTHN_FLAG_BS: u8 = 0x10;
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: Attested credential data included (`AT`).
+pub const WEBAUTHN_FLAG_AT: u8 = 0x40;
+/// W3C WebAuthn §6.1 `authenticatorData` flag bit: Extension data included (`ED`).
+pub const WEBAUTHN_FLAG_ED: u8 = 0x80;
 /// Canonical WebAuthn Level 3 hardware-bound flag byte (`UP=1, UV=1, BE=0, BS=0`).
 pub const WEBAUTHN_FLAGS_L3_HARDWARE: u8 = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
 
@@ -519,15 +523,23 @@ impl WebAuthnVerifierPolicy {
     }
 }
 
+fn is_valid_webauthn_dns_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 fn validate_webauthn_rp_and_origin(rp_id: &str, origin: &str) -> Result<(), CoreError> {
-    if rp_id.is_empty()
-        || rp_id.starts_with('.')
-        || rp_id.ends_with('.')
-        || rp_id.contains("..")
-        || !rp_id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-    {
+    if !is_valid_webauthn_dns_host(rp_id) {
         return Err(CoreError::InvalidWebAuthnAssertion(
             "invalid WebAuthn rp_id".to_string(),
         ));
@@ -539,7 +551,7 @@ fn validate_webauthn_rp_and_origin(rp_id: &str, origin: &str) -> Result<(), Core
     };
     if authority.is_empty()
         || authority.chars().any(char::is_whitespace)
-        || authority.contains(['/', '?', '#', '@'])
+        || authority.contains(['/', '?', '#', '@', '\\'])
     {
         return Err(CoreError::InvalidWebAuthnAssertion(
             "origin must be a strict https://<host>[:<port>] authority".to_string(),
@@ -559,9 +571,9 @@ fn validate_webauthn_rp_and_origin(rp_id: &str, origin: &str) -> Result<(), Core
         }
         None => authority,
     };
-    if host.is_empty() {
+    if !is_valid_webauthn_dns_host(host) {
         return Err(CoreError::InvalidWebAuthnAssertion(
-            "origin host must not be empty".to_string(),
+            "origin host is not a valid lowercase DNS hostname".to_string(),
         ));
     }
     let host_matches_rp = host == rp_id || host.ends_with(&format!(".{rp_id}"));
@@ -780,6 +792,12 @@ impl WebAuthnAssertion {
                 "authenticatorData BS flag is set (BS=0 non-synced key required)".to_string(),
             ));
         }
+        if (flags & (WEBAUTHN_FLAG_AT | WEBAUTHN_FLAG_ED)) == 0 && auth_data.len() != 37 {
+            return Err(CoreError::InvalidWebAuthnAssertion(format!(
+                "authenticatorData has unexpected trailing bytes ({} != 37) without AT/ED flag",
+                auth_data.len()
+            )));
+        }
         let sign_count =
             u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
 
@@ -894,18 +912,24 @@ impl WebAuthnAssertion {
         policy: &WebAuthnVerifierPolicy,
     ) -> Result<u32, CoreError> {
         let normalized = self.approver_id.trim().to_ascii_lowercase();
-        let keys = policy.enrolled_keys.get(&normalized).ok_or_else(|| {
-            CoreError::InvalidWebAuthnAssertion(format!(
+        let matched_keys: Vec<&WebAuthnPublicKey> = policy
+            .enrolled_keys
+            .iter()
+            .filter(|(k, _)| k.trim().to_ascii_lowercase() == normalized)
+            .flat_map(|(_, v)| v.iter())
+            .collect();
+        if matched_keys.is_empty() {
+            return Err(CoreError::InvalidWebAuthnAssertion(format!(
                 "no enrolled WebAuthn key for approver `{}`",
                 self.approver_id.trim()
-            ))
-        })?;
+            )));
+        }
         let mut candidates: Vec<&WebAuthnPublicKey> = match self.credential_id.as_deref() {
-            Some(cid) => keys
-                .iter()
+            Some(cid) => matched_keys
+                .into_iter()
                 .filter(|k| k.credential_id() == Some(cid))
                 .collect(),
-            None => keys.iter().collect(),
+            None => matched_keys,
         };
         if candidates.is_empty() {
             return Err(CoreError::InvalidWebAuthnAssertion(
@@ -1963,6 +1987,107 @@ mod tests {
         assert!(
             short_auth
                 .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .is_err()
+        );
+
+        // Extended hardware authenticatorData with ED=1 extension bytes passes; unflagged trailing bytes rejected
+        let cd_ok = serde_json::to_vec(&json!({
+            "type": "webauthn.get",
+            "challenge": webauthn_challenge_b64url(&action_hash),
+            "origin": origin,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let mut ext_auth = Vec::new();
+        ext_auth.extend_from_slice(&rp_hash);
+        ext_auth.push(WEBAUTHN_FLAGS_L3_HARDWARE | WEBAUTHN_FLAG_ED);
+        ext_auth.extend_from_slice(&12u32.to_be_bytes());
+        ext_auth.extend_from_slice(&[0xa1, 0x64, b'h', b'm', b'a', b'c', 0xf5]);
+        let mut ext_msg = ext_auth.clone();
+        ext_msg.extend_from_slice(&Sha256::digest(&cd_ok));
+        let ext_sig = ed_sk.sign(&ext_msg);
+        let ext_assertion = WebAuthnAssertion {
+            approver_id: "bob".into(),
+            backup_eligible: false,
+            backup_state: false,
+            user_verified: true,
+            origin: origin.into(),
+            target: "tenant-acme".into(),
+            action_hash: action_hash.clone(),
+            authenticator_data_b64: BASE64_STD.encode(&ext_auth),
+            client_data_json_b64: BASE64_STD.encode(&cd_ok),
+            signature_b64: BASE64_STD.encode(ext_sig.to_bytes()),
+            credential_id: None,
+        };
+        assert_eq!(
+            ext_assertion
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .unwrap(),
+            12
+        );
+
+        let mut unflagged_ext = ext_auth;
+        unflagged_ext[32] = WEBAUTHN_FLAGS_L3_HARDWARE; // ED=0, AT=0 with trailing bytes!
+        let mut unflagged_msg = unflagged_ext.clone();
+        unflagged_msg.extend_from_slice(&Sha256::digest(&cd_ok));
+        let unflagged_sig = ed_sk.sign(&unflagged_msg);
+        let unflagged_assertion = WebAuthnAssertion {
+            authenticator_data_b64: BASE64_STD.encode(&unflagged_ext),
+            signature_b64: BASE64_STD.encode(unflagged_sig.to_bytes()),
+            ..ext_assertion
+        };
+        assert!(
+            unflagged_assertion
+                .verify_with_key(&action_hash, rp_id, origin, &ed_pk)
+                .is_err()
+        );
+
+        // Trailing garbage byte after valid ASN.1 DER ES256 signature rejected
+        let mut trailing_der = es_ok.clone();
+        let mut der_bytes = decode_strict_base64(&trailing_der.signature_b64).unwrap();
+        der_bytes.push(0x00);
+        trailing_der.signature_b64 = BASE64_STD.encode(der_bytes);
+        assert!(
+            trailing_der
+                .verify_with_key(&action_hash, rp_id, origin, &p256_pk)
+                .is_err()
+        );
+
+        // Malformed origin hosts (leading dot, double dot, bad label chars) rejected
+        for bad_origin in [
+            "https://.acme.internal",
+            "https://foo..bar.acme.internal",
+            "https://-bad.acme.internal",
+            "https://evil%00.acme.internal",
+        ] {
+            assert!(
+                es_ok
+                    .verify_with_key(&action_hash, rp_id, bad_origin, &p256_pk)
+                    .is_err(),
+                "expected bad origin `{bad_origin}` to fail"
+            );
+        }
+
+        // Deserialized WebAuthnVerifierPolicy with mixed-case approver key verifies, yet cannot spoof dual quorum
+        let mixed_policy_json = json!({
+            "rp_id": rp_id,
+            "expected_origin": origin,
+            "enrolled_keys": {
+                "Alice": [p256_pk],
+            }
+        });
+        let mixed_policy: WebAuthnVerifierPolicy =
+            serde_json::from_value(mixed_policy_json).unwrap();
+        assert_eq!(
+            es_ok
+                .verify_with_policy(&action_hash, &mixed_policy)
+                .unwrap(),
+            15
+        );
+        let mut es_alice_upper = es_ok.clone();
+        es_alice_upper.approver_id = " ALICE ".into();
+        assert!(
+            verify_webauthn_quorum(&[es_ok, es_alice_upper], &action_hash, 2, &mixed_policy)
                 .is_err()
         );
     }

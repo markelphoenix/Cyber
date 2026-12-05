@@ -134,12 +134,22 @@
     }, 4200);
   }
 
+  async function parseResponseBody(resp) {
+    const text = await resp.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      return { error: text.trim() || "HTTP " + resp.status };
+    }
+  }
+
   async function apiGet(path) {
     const resp = await fetch(path, {
       method: "GET",
       headers: { Accept: "application/json" }
     });
-    const data = await resp.json();
+    const data = await parseResponseBody(resp);
     return { ok: resp.ok, status: resp.status, data: data };
   }
 
@@ -152,7 +162,7 @@
       },
       body: JSON.stringify(payload || {})
     });
-    const data = await resp.json();
+    const data = await parseResponseBody(resp);
     return { ok: resp.ok, status: resp.status, data: data };
   }
 
@@ -346,9 +356,12 @@
     $("cbom-you-act").textContent = s.you_control_act_now + " need action now";
     $("cbom-vendor-count").textContent = String(s.vendor_managed_count);
     $("cbom-vendor-act").textContent = s.vendor_managed_act_now + " waiting on vendor";
+    const ephCount = s.ephemeral_hidden_count;
     $("cbom-ephemeral-note").textContent =
-      s.ephemeral_hidden_count +
-      " short-lived auto-renewing certificate hidden from priority clutter (timeline evaluated at " +
+      ephCount +
+      " short-lived auto-renewing " +
+      (ephCount === 1 ? "certificate" : "certificates") +
+      " hidden from priority clutter (timeline evaluated at " +
       state.cbom.t_now_year +
       ").";
   }
@@ -394,11 +407,19 @@
     });
   }
 
+  function syncSliderValue(id, value, baseMax) {
+    const input = $(id);
+    const rounded = Math.round(value);
+    const neededMax = Math.max(baseMax, rounded);
+    input.max = String(neededMax);
+    input.value = String(rounded);
+  }
+
   function renderSpendCap(state) {
     const sc = state.spend_cap;
-    $("slider-cap").value = String(Math.round(sc.monthly_cap_usd));
-    $("slider-spent").value = String(Math.round(sc.spent_usd));
-    $("slider-grace").value = String(Math.round(sc.fast_model_grace_remaining_usd));
+    syncSliderValue("slider-cap", sc.monthly_cap_usd, 500);
+    syncSliderValue("slider-spent", sc.spent_usd, 500);
+    syncSliderValue("slider-grace", sc.fast_model_grace_remaining_usd, 50);
     updateSpendLadderPreview(sc.monthly_cap_usd, sc.spent_usd, sc.fast_model_grace_remaining_usd);
   }
 
@@ -467,15 +488,29 @@
       tr.appendChild(el("td", "", o.ownership === "you_control" ? "You Control" : "Vendor Managed"));
       tr.appendChild(el("td", "mono", m.margin_years.toFixed(2) + " (" + m.formula + ")"));
       const bCell = document.createElement("td");
-      const bClass =
-        m.bucket === "act_now"
-          ? "pill pill-danger"
-          : m.bucket === "plan"
-          ? "pill pill-warn"
-          : m.bucket === "ephemeral"
-          ? "pill pill-neutral"
-          : "pill pill-ok";
-      bCell.appendChild(el("span", bClass, m.bucket));
+      let bClass;
+      let bText;
+      let bTitle = "";
+      if (o.is_quantum_safe) {
+        bClass = "pill pill-ok";
+        bText = "quantum_safe";
+        bTitle = "Already quantum-safe (Mosca timeline bucket: " + m.bucket + ")";
+      } else if (m.bucket === "act_now") {
+        bClass = "pill pill-danger";
+        bText = m.bucket;
+      } else if (m.bucket === "plan") {
+        bClass = "pill pill-warn";
+        bText = m.bucket;
+      } else if (m.bucket === "ephemeral") {
+        bClass = "pill pill-neutral";
+        bText = m.bucket;
+      } else {
+        bClass = "pill pill-ok";
+        bText = m.bucket;
+      }
+      const bPill = el("span", bClass, bText);
+      if (bTitle) bPill.title = bTitle;
+      bCell.appendChild(bPill);
       tr.appendChild(bCell);
       tbody.appendChild(tr);
     });
@@ -782,38 +817,46 @@
 
     $("spend-cap-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
-      const res = await apiPost("/api/spend-cap", {
-        monthly_cap_usd: Number($("slider-cap").value),
-        spent_usd: Number($("slider-spent").value),
-        fast_model_grace_remaining_usd: Number($("slider-grace").value)
-      });
-      if (!res.ok) {
-        showToast("Spend cap rejected: " + (res.data.error || res.status), "error");
-        return;
+      try {
+        const res = await apiPost("/api/spend-cap", {
+          monthly_cap_usd: Number($("slider-cap").value),
+          spent_usd: Number($("slider-spent").value),
+          fast_model_grace_remaining_usd: Number($("slider-grace").value)
+        });
+        if (!res.ok) {
+          showToast("Spend cap rejected: " + (res.data.error || res.status), "error");
+          return;
+        }
+        showToast("Saved monthly AI spend cap ($" + res.data.spend_cap.monthly_cap_usd + ").", "ok");
+      } catch (err) {
+        showToast("Network error saving spend cap: " + err.message, "error");
       }
-      showToast("Saved monthly AI spend cap ($" + res.data.spend_cap.monthly_cap_usd + ").", "ok");
     });
 
     $("wizard-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
-      const res = await apiPost("/api/wizard", {
-        industry: $("wiz-industry").value,
-        cloud_stack: $("wiz-cloud").value,
-        automation: $("wiz-comfort").value
-      });
-      if (!res.ok) {
-        showToast("Preset update failed: " + (res.data.error || res.status), "error");
-        return;
+      try {
+        const res = await apiPost("/api/wizard", {
+          industry: $("wiz-industry").value,
+          cloud_stack: $("wiz-cloud").value,
+          automation: $("wiz-comfort").value
+        });
+        if (!res.ok) {
+          showToast("Preset update failed: " + (res.data.error || res.status), "error");
+          return;
+        }
+        showToast(
+          "Applied preset \"" +
+            res.data.preset.preset_name +
+            "\" & signed audit entry " +
+            res.data.merkle_entry_id +
+            ".",
+          "ok"
+        );
+        await refreshAll();
+      } catch (err) {
+        showToast("Network error saving preset: " + err.message, "error");
       }
-      showToast(
-        "Applied preset \"" +
-          res.data.preset.preset_name +
-          "\" & signed audit entry " +
-          res.data.merkle_entry_id +
-          ".",
-        "ok"
-      );
-      await refreshAll();
     });
 
     $("replay-form").addEventListener("submit", function (ev) {
@@ -851,30 +894,38 @@
       const box = $("merkle-verify-result");
       box.hidden = false;
       clearEl(box);
-      const res = await apiPost("/api/merkle/verify", {});
-      if (res.ok && res.data.valid) {
-        box.className = "result-panel ok";
-        box.appendChild(el("span", "pill pill-ok", "CHAIN & DUAL PQC SIGNATURES VERIFIED"));
-        box.appendChild(
-          el(
-            "div",
-            "footnote mono",
-            "entries=" +
-              res.data.entries_verified +
-              " | inclusion_proofs=" +
-              res.data.inclusion_proofs_verified +
-              " | elapsed=" +
-              res.data.elapsed_ms +
-              "ms | root=" +
-              shortDigest(res.data.root_digest)
-          )
-        );
-        showToast("All Merkle entries & Ed25519 + ML-DSA-65 signatures verified.", "ok");
-      } else {
+      try {
+        const res = await apiPost("/api/merkle/verify", {});
+        if (res.ok && res.data.valid) {
+          box.className = "result-panel ok";
+          box.appendChild(el("span", "pill pill-ok", "CHAIN & DUAL PQC SIGNATURES VERIFIED"));
+          box.appendChild(
+            el(
+              "div",
+              "footnote mono",
+              "entries=" +
+                res.data.entries_verified +
+                " | inclusion_proofs=" +
+                res.data.inclusion_proofs_verified +
+                " | elapsed=" +
+                res.data.elapsed_ms +
+                "ms | root=" +
+                shortDigest(res.data.root_digest)
+            )
+          );
+          showToast("All Merkle entries & Ed25519 + ML-DSA-65 signatures verified.", "ok");
+        } else {
+          box.className = "result-panel danger";
+          box.appendChild(el("span", "pill pill-danger", "INTEGRITY VERIFICATION FAILED"));
+          box.appendChild(el("div", "footnote mono", res.data.error || "Verification error"));
+          showToast("Merkle chain verification failed!", "error");
+        }
+        await refreshAll();
+      } catch (err) {
         box.className = "result-panel danger";
-        box.appendChild(el("span", "pill pill-danger", "INTEGRITY VERIFICATION FAILED"));
-        box.appendChild(el("div", "footnote mono", res.data.error || "Verification error"));
-        showToast("Merkle chain verification failed!", "error");
+        box.appendChild(el("span", "pill pill-danger", "VERIFICATION ERROR"));
+        box.appendChild(el("div", "footnote mono", err.message));
+        showToast("Network error during Merkle verification: " + err.message, "error");
       }
     });
 
