@@ -34,7 +34,11 @@ Regenerate this tracked file list with `git ls-files`.
   workflows/
     ci.yml
 .gitignore
+LICENSE
+LICENSE-APACHE
+LICENSE-MIT-0
 README.md
+SECURITY.md
 docs/
   adr/
     0001-licensing-boundary.md
@@ -92,7 +96,7 @@ tools/
   tco_calculator.py
 ```
 
-Total tracked deliverables: 68 files.
+Total tracked deliverables: 72 files.
 
 ## Quickstart: Track B Rust workspace (`poc/`)
 
@@ -138,3 +142,14 @@ python tools/tco_calculator.py --all --alerts-per-day 2500 --ttl-seconds 3600 --
 python tools/tco_calculator.py --llm --camel-calls-per-alert 2 --format markdown
 python tools/tco_calculator.py --validation --val-ptaas-annual-usd 45000 --format markdown
 ```
+
+## License, no warranty, and no liability
+
+All original code, architecture documents, ADRs, JSON Schemas, scripts, configs, and test fixtures in this repository are dual-licensed at your option under:
+
+- **[MIT No Attribution (`MIT-0`)](LICENSE-MIT-0)** — complete, unrestricted commercial and non-commercial use, modification, redistribution, sublicensing, and sale with **no attribution required**.
+- **[Apache License, Version 2.0 (`Apache-2.0`)](LICENSE-APACHE)** — permissive reuse with an explicit patent license grant.
+
+See [LICENSE](LICENSE) for the full notice and [SECURITY.md](SECURITY.md) for proof-of-concept scope and private vulnerability reporting.
+
+> **Disclaimer:** **ALL MATERIALS IN THIS REPOSITORY ARE PROVIDED "AS IS", WITHOUT WARRANTY, GUARANTEE, OR CONDITION OF ANY KIND, EXPRESS OR IMPLIED.** Neither the authors nor copyright holders assume any liability for any claim, damages, security incident, outage, data loss, or compliance outcome arising from use of this repository. Nothing here constitutes legal, compliance, or professional security advice. Third-party crates (`poc/Cargo.lock`), optional container images (`poc/Dockerfile`, `poc/docker-compose.yml`), and upstream projects cited in [ADR 0001](docs/adr/0001-licensing-boundary.md) remain subject to their own upstream licenses.

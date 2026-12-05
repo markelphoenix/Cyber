@@ -1,0 +1,48 @@
+Copyright 2026 markelphoenix
+
+SPDX-License-Identifier: MIT-0 OR Apache-2.0
+
+All original source code, documentation, architecture decision records (ADRs),
+JSON Schemas, configurations, policies, scripts, and test fixtures in this
+repository are dual-licensed under your choice of either:
+
+  1. MIT No Attribution License (MIT-0) — see LICENSE-MIT-0
+     Permits complete, unrestricted commercial and non-commercial use, copying,
+     modification, merging, publishing, distribution, sublicensing, and sale
+     with no attribution requirement.
+
+  2. Apache License, Version 2.0 (Apache-2.0) — see LICENSE-APACHE
+     Permits broad commercial and non-commercial use with an explicit patent
+     license grant under Apache-2.0 terms.
+
+You may choose either license independently when using, copying, modifying, or
+redistributing original materials from this repository.
+
+NO GUARANTEE, NO WARRANTY, AND NO LIABILITY
+
+THIS REPOSITORY AND ALL ASSOCIATED SOFTWARE, ARCHITECTURE, DOCUMENTATION,
+SCHEMAS, CONFIGURATIONS, AND COST MODELS ARE PROVIDED "AS IS", WITHOUT WARRANTY,
+GUARANTEE, OR CONDITION OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE,
+SECURITY, REGULATORY COMPLIANCE, ACCURACY, AND NONINFRINGEMENT.
+
+IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR COPYRIGHT HOLDERS BE LIABLE FOR
+ANY CLAIM, DAMAGES, SECURITY INCIDENT, DATA LOSS, OUTAGE, COMPLIANCE FINDING, OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT (INCLUDING NEGLIGENCE),
+OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THIS REPOSITORY OR THE
+USE OR OTHER DEALINGS IN THIS REPOSITORY. YOU ASSUME ALL RESPONSIBILITY AND RISK
+FOR EVALUATING, HARDENING, VALIDATING, AND OPERATING ANY SYSTEM BASED ON THESE
+MATERIALS.
+
+Nothing in this repository constitutes legal, regulatory, compliance, or
+professional security advice. The Track B Rust proof of concept uses pure-Rust
+cryptography by default and is NOT FIPS 140-3 validated (see poc/README.md and
+docs/adr/0009-rust-implementation-and-fips-140-3.md).
+
+THIRD-PARTY COMPONENTS
+
+Third-party libraries, Rust crates resolved in poc/Cargo.lock, optional
+container images referenced in poc/Dockerfile and poc/docker-compose.yml, and
+upstream open-source tools cataloged in docs/adr/0001-licensing-boundary.md are
+NOT authored by markelphoenix and remain licensed solely under their respective
+upstream licenses.

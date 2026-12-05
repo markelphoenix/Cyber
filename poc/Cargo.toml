@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.0"
-license = "Apache-2.0"
+license = "MIT-0 OR Apache-2.0"
 repository = "https://github.com/markelphoenix/Cyber"
 description = "AegisMesh v2 Track B Rust-first security control-plane and gateway POC"
 

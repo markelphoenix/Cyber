@@ -59,3 +59,7 @@ docker run --rm --entrypoint /usr/local/bin/aegisctl aegismesh-poc:local demo
 ## FIPS 140-3 note
 
 This POC uses pure-Rust cryptography (`sha2`, `ed25519-dalek`, `p256`, `fips204`) so `cargo test` compiles cleanly across Windows/macOS/Linux without requiring host `CMake`, `NASM`, or `Perl`. Federal `FIPS 140-3` builds must swap to `aws-lc-rs` / `AWS-LC-FIPS v4.0` (`#5595`/`#5596`) per [ADR 0009](../docs/adr/0009-rust-implementation-and-fips-140-3.md). Never claim `FIPS 140-3` validation for this pure-Rust POC profile or on macOS.
+
+## License and disclaimer
+
+Original workspace code and assets are dual-licensed under **`MIT-0 OR Apache-2.0`** ([LICENSE](../LICENSE), [LICENSE-MIT-0](../LICENSE-MIT-0), [LICENSE-APACHE](../LICENSE-APACHE)) and provided **"AS IS"** with no guarantee, warranty, or liability. Third-party crates in `Cargo.lock` and optional container images retain their own upstream licenses.

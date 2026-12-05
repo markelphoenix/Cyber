@@ -48,7 +48,7 @@ services:
     volumes:
       - rustfs-data:/data
 
-  # Plane 3: Rust aegis-mcpd MCP 2026-07-28 HTTP policy gateway (Apache-2.0)
+  # Plane 3: Rust aegis-mcpd MCP 2026-07-28 HTTP policy gateway (MIT-0 OR Apache-2.0)
   aegis-mcpd:
     build:
       context: ..
