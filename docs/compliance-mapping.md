@@ -1,8 +1,8 @@
 # Compliance, post-quantum cryptography, and legal boundaries
 
-- **Version:** 2.2 (December 2026 baseline; adds `NIST CSF 2.0`, active 2026–2029 mandates, `CA/B SC-081v3`, `NTS/NTP` backing for `A.8.17`, and replaces archived `MinIO`)
+- **Version:** 2.3 (December 2026 baseline; adds `ADR 0007` UX/packaging presets, 2-key recovery & MSP/MDR handoff auditability)
 - **Mode:** Reference
-- **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0002](adr/0002-progressive-autonomy.md), [ADR 0003](adr/0003-mcp-and-camel-security.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [rca-artex-missed-gap.md](rca-artex-missed-gap.md)
+- **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0002](adr/0002-progressive-autonomy.md), [ADR 0003](adr/0003-mcp-and-camel-security.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0007](adr/0007-operator-experience-and-packaging.md), [rca-artex-missed-gap.md](rca-artex-missed-gap.md)
 
 > **Warning:** This matrix maps engineering controls to regulatory clauses for architecture review and audit preparation. It is not formal legal counsel or an accredited audit attestation. Confirm scoped obligations with external auditors and legal counsel before making compliance commitments.
 
@@ -86,7 +86,7 @@ AegisMesh v2 generates **nine** machine-verifiable evidence streams to reduce ma
 2. **AI agent Merkle flight recorder:** Hash-chained JSON logs under S3 Object Lock (`COMPLIANCE` or `GOVERNANCE` mode) proving sequence integrity and tamper evidence for every MCP and A2A tool call.
 3. **Virtual patch lifecycle ledger:** Timestamped state transitions (`OBSERVE` to `RETIRED`), `verify_query` outputs, and offline-host re-hydration records proving compensating control coverage during KEV patch windows.
 4. **24-hour replay simulation reports:** Signed `{matched_events, unique_assets, est_fp_rate, cpu_cost_us_per_event, blast_radius_diff}` artifacts attached to every policy change ticket.
-5. **WebAuthn L3 assertion records:** Hardware-bound (`BE=0`) cryptographic signatures binding `origin + action_hash + target` for helpdesk MFA resets, Tier-C destructive actions, `L3` kill-switch recoveries, OAuth app consents, break-glass quorum events, and active validation runs.
+5. **WebAuthn L3 assertion records:** Hardware-bound (`BE=0`) cryptographic signatures binding `origin + action_hash + target` for helpdesk MFA resets, Tier-C destructive actions, `L3` kill-switch recoveries, OAuth app consents, break-glass quorum events, active validation runs, mandatory 2-key recovery enrollments, and `ActionCard` `Undo / Allow` approvals ([ADR 0007](adr/0007-operator-experience-and-packaging.md)).
 6. **Passive CBOM & CLM export:** CycloneDX-compatible cryptography bill of materials tracking classical vs. post-quantum TLS cipher suites, KEM groups, and `cert-manager` certificate lifetimes (`CA/B SC-081v3`).
 7. **Continuous validation and fix-and-prove reports:** Signed `ValidationJob` ROE manifests, `WIMSE draft-asor` delegation digests, blind-mode `OCSF v1.9.0` scoring matrices (`MTTD`, `MTTC`, detection and block accuracy), and virtual-patch pre/post-patch proof hashes (`proof_sha256`).
 8. **Authenticated time-sync (`NTS/NTP`) & update provenance logs:** Continuous clock-skew attestation (`<= 100 ms`, backing `ISO/IEC 27001:2022 A.8.17`), `go-tuf` signed bundle verification chains, and heartbeat-loss incident records.

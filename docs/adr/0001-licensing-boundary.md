@@ -72,7 +72,7 @@ flowchart LR
 
 ## Verified open-source licensing boundary matrix
 
-The table below covers all **82** individual upstream component entries (strictly **1 tool per row**) verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
+The table below covers all **83** individual upstream component entries (strictly **1 tool per row**) verified in December 2026 for commercial SaaS, MSP, or appliance safety compared against internal enterprise SOC deployment.
 
 | Component | Canonical repo | License | Commercial SaaS or product safe | Key trap or boundary rule |
 | :--- | :--- | :--- | :--- | :--- |
@@ -158,6 +158,7 @@ The table below covers all **82** individual upstream component entries (strictl
 | Open Policy Agent (OPA) | `open-policy-agent/opa` | Apache-2.0 | Yes | Policy evaluation engine paired with `CEL` inside `aegis-mcpd` ([ADR 0003](0003-mcp-and-camel-security.md)). |
 | Headscale | `juanfont/headscale` | BSD-3-Clause | Yes | Optional self-hosted, open-source Tailscale-compatible control plane avoiding Tailscale's closed server. |
 | Trivy | `aquasecurity/trivy` | Apache-2.0 | Yes *(pin SHA; avoid `v0.69.4`)* | Referenced in Mar 19, 2026 **`CVE-2026-33634`** supply-chain compromise (`v0.69.4` / floating Action tags; [ADR 0006](0006-cicd-supply-chain-and-ai-spm.md)). AegisMesh standardizes on `Syft` + `Grype`; if using `Trivy`, pin immutable commits/digests. |
+| SQLite | `sqlite/sqlite` *(mirror of `sqlite.org`)* | Public Domain (`blessing`) | Yes | Embedded transactional control-plane state store for the **Single-Box Appliance** packaging mode ([ADR 0007](0007-operator-experience-and-packaging.md)). |
 
 > **Note on proprietary commercial platforms:** External tenant-licensed platforms (`NodeZero` by Horizon3.ai, `XBOW`, `Pentera`, `ARTEX PRO`, `PentAGI Enterprise`, `Strix Enterprise`, `MinIO AIStor`, `Jira`, `ServiceNow`, `BloodHound Enterprise`) operate under proprietary commercial terms and integrate solely as external tenant-licensed APIs or customer-owned endpoints.
 

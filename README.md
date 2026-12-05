@@ -8,7 +8,8 @@
 
 ## Pick your reading path
 
-- **Startup or product builder:** Review the 82-entry 1-tool-per-row license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), autonomous validation in [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), resilience & MinIO-free WORM storage in [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md), CI/CD & AI-SPM in [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
+- **Small org or limited IT skills:** Start with [docs/adr/0007-operator-experience-and-packaging.md](docs/adr/0007-operator-experience-and-packaging.md) (Cloud Turnkey SaaS, Single-Box Appliance, `Autopilot View`, plain-English Action Cards + 1-click Undo, no-MDM onboarding, and MSP/MDR handoff) plus Profiles 0 and A in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
+- **Startup or product builder:** Review the 83-entry 1-tool-per-row license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), autonomous validation in [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), resilience & MinIO-free WORM storage in [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md), CI/CD & AI-SPM in [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md), UX & packaging modes in [docs/adr/0007-operator-experience-and-packaging.md](docs/adr/0007-operator-experience-and-packaging.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
 - **Enterprise security buyer:** Start with the Day-0 to Day-30 onboarding tracks in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), the zero-outage rollout rules in [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), active 2026–2029 compliance mandates (`EU CRA`, `SC-081v3`, `NIST CSF 2.0`) in [docs/compliance-mapping.md](docs/compliance-mapping.md), and run the TCO calculator for your seat count.
 - **Executive or interview panel:** Read [docs/panel-playbook.md](docs/panel-playbook.md) for the verified vendor fact-check audit, 2025 to 2026 M&A board, and Q&A battlecards, alongside [docs/rca-artex-missed-gap.md](docs/rca-artex-missed-gap.md) (how the Turn 1 gap occurred and how `v2.2.0` closed 16 follow-on gaps) and [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
@@ -38,6 +39,7 @@ docs/
     0004-continuous-autonomous-validation.md
     0005-control-plane-resilience-and-self-security.md
     0006-cicd-supply-chain-and-ai-spm.md
+    0007-operator-experience-and-packaging.md
   architecture/
     aegismesh-v2.md
   compliance-mapping.md
@@ -49,7 +51,7 @@ tools/
   tco_calculator.py
 ```
 
-Total tracked deliverables: 14 files.
+Total tracked deliverables: 15 files.
 
 ## Quickstart: TCO calculator and tests
 
