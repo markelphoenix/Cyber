@@ -1,0 +1,27 @@
+[package]
+name = "aegis-mcpd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-OS local stdio JSON-RPC MCP broker and MCP 2026-07-28 HTTP policy gateway"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aegis-mcpd"
+path = "src/main.rs"
+
+[dependencies]
+aegis-core.workspace = true
+aegis-recorder.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

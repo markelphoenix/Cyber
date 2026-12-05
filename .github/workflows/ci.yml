@@ -1,0 +1,139 @@
+name: AegisMesh v2 CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  python-governance-and-tco:
+    name: Python TCO & Doc/Schema Governance (Draft 2020-12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pytest and Draft 2020-12 jsonschema validators
+        run: python -m pip install --upgrade pip && pip install pytest jsonschema rfc3339-validator
+      - name: Syntax check Python modules
+        run: python -m py_compile tools/tco_calculator.py tests/test_tco_calculator.py tests/test_doc_governance.py
+      - name: Run TCO and governance test suite
+        run: pytest -v tests/
+
+  rust-workspace:
+    name: Rust Track B Workspace (Edition 2024, MSRV 1.98.0)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: poc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.98.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: poc -> target
+      - name: Check rustfmt
+        run: cargo fmt --all -- --check
+      - name: Run clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build workspace binaries (required for E2E process tests)
+        run: cargo build --workspace --bins --locked
+      - name: Run workspace unit, integration, and compile_fail doctests
+        run: cargo test --workspace --locked
+
+  rust-license-policy:
+    name: Rust License & Supply-Chain Policy (ADR 0001 / ADR 0009)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.98.0"
+      - name: Enforce cargo-deny (licenses, advisories, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          arguments: --manifest-path poc/Cargo.toml --config poc/deny.toml --locked
+      # Note (ADR 0009 Section 4): When enabling cargo-vet, install the SHA-256
+      # checksum-verified v0.10.4 binary from GitHub Releases — NEVER run
+      # `cargo install cargo-vet` (crates.io 0.10.3 lacks fix #708).
+
+  schema-regex-and-mermaid:
+    name: ECMA-262 Schema Regexes & Mermaid Blocks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Validate all JSON Schema patterns under V8 ECMA-262 unicode mode
+        run: |
+          node -e '
+          const fs = require("fs");
+          const files = [
+            "docs/schemas/anti-deepfake-verification-record.schema.json",
+            "docs/schemas/merkle-flight-recorder-entry.schema.json",
+          ];
+          let count = 0;
+          function walk(node, path) {
+            if (!node || typeof node !== "object") return;
+            if (typeof node.pattern === "string") {
+              new RegExp(node.pattern, "u");
+              count++;
+            }
+            for (const [k, v] of Object.entries(node)) walk(v, path + "." + k);
+          }
+          for (const f of files) walk(JSON.parse(fs.readFileSync(f, "utf8")), f);
+          console.log("Validated " + count + " ECMA-262 regex patterns cleanly.");
+          if (count < 20) process.exit(1);
+          '
+      - name: Check Mermaid fenced diagrams syntax (unclosed/HTML tags/headers)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const { execSync } = require("child_process");
+          const mdFiles = execSync("git ls-files \"*.md\"", { encoding: "utf8" })
+            .split(/\r?\n/)
+            .filter(Boolean);
+          const validStarts = /^(flowchart|graph|sequenceDiagram|stateDiagram-v2|classDiagram|erDiagram|gantt|pie|gitGraph|mindmap|timeline)\b/;
+          let blocks = 0;
+          for (const f of mdFiles) {
+            const lines = fs.readFileSync(f, "utf8").split("\n");
+            let inMermaid = false;
+            let buf = [];
+            for (let i = 0; i < lines.length; i++) {
+              const s = lines[i].trim();
+              if (!inMermaid && s === "```mermaid") {
+                inMermaid = true;
+                buf = [];
+              } else if (inMermaid && s === "```") {
+                inMermaid = false;
+                blocks++;
+                const body = buf.join("\n").trim();
+                const first = body.split("\n").find((l) => l.trim() && !l.trim().startsWith("%%")) || "";
+                if (!validStarts.test(first.trim())) {
+                  console.error(f + ": invalid mermaid directive: " + first);
+                  process.exit(1);
+                }
+                if (/<(?!\/?br\s*\/?>)[A-Za-z\/][^>]*>/.test(body)) {
+                  console.error(f + ": raw unescaped HTML-like tag in mermaid block");
+                  process.exit(1);
+                }
+              } else if (inMermaid) {
+                buf.push(lines[i]);
+              }
+            }
+            if (inMermaid) {
+              console.error(f + ": unclosed mermaid fence");
+              process.exit(1);
+            }
+          }
+          console.log("Verified " + blocks + " Mermaid blocks cleanly.");
+          '

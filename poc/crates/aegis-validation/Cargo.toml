@@ -1,0 +1,18 @@
+[package]
+name = "aegis-validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ValidationJob ROE admission gate (Purdue L0-L2 hard deny, SSRF/IMDS/NAT64 deny list, quorum) and blind-mode scorer"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-core.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

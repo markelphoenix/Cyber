@@ -1,0 +1,17 @@
+[package]
+name = "aegis-camel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CaMeL dual-LLM SOC triage runtime with compile-time Tainted<T> enforcement and anti-suppression invariant"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

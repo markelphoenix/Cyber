@@ -15,13 +15,14 @@ import json
 import pathlib
 import re
 import subprocess
+import tomllib
 from typing import Any
 
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-EXPECTED_TRACKED_FILES = sorted(
+EXPECTED_TRACK_A_FILES = sorted(
     [
         ".gitignore",
         "README.md",
@@ -47,6 +48,37 @@ EXPECTED_TRACKED_FILES = sorted(
     ]
 )
 
+REQUIRED_TRACK_B_FILES = sorted(
+    [
+        ".gitattributes",
+        ".github/workflows/ci.yml",
+        "poc/Cargo.lock",
+        "poc/Cargo.toml",
+        "poc/Dockerfile",
+        "poc/README.md",
+        "poc/config/statime/ntp.toml",
+        "poc/config/vector/vector.toml",
+        "poc/config/zeek/pqc_key_share.zeek",
+        "poc/crates/aegis-autonomy/Cargo.toml",
+        "poc/crates/aegis-camel/Cargo.toml",
+        "poc/crates/aegis-cbom/Cargo.toml",
+        "poc/crates/aegis-cli/Cargo.toml",
+        "poc/crates/aegis-core/Cargo.toml",
+        "poc/crates/aegis-ices/Cargo.toml",
+        "poc/crates/aegis-mcpd/Cargo.toml",
+        "poc/crates/aegis-recorder/Cargo.toml",
+        "poc/crates/aegis-tee/Cargo.toml",
+        "poc/crates/aegis-ux/Cargo.toml",
+        "poc/crates/aegis-validation/Cargo.toml",
+        "poc/data/sample_cbom_feeds.json",
+        "poc/data/sample_ocsf_24h.ndjson",
+        "poc/deny.toml",
+        "poc/docker-compose.yml",
+        "poc/policies/mcp_policy.cel",
+        "poc/rust-toolchain.toml",
+    ]
+)
+
 EXPECTED_ADR_0001_ROWS = 149
 EXPECTED_GENESIS_JCS_LEN = 1558
 EXPECTED_GENESIS_LEAF = "sha256:75edbf2843cb2155e4df4e39a7eb5533f57ba2d785bae2a8a05ea0b93f5e37d1"
@@ -69,7 +101,7 @@ def _git_ls_files() -> list[str]:
 
 
 def _all_repo_markdown_paths() -> list[pathlib.Path]:
-    return [REPO_ROOT / rel for rel in EXPECTED_TRACKED_FILES if rel.endswith(".md")]
+    return [REPO_ROOT / rel for rel in _git_ls_files() if rel.endswith(".md")]
 
 
 def _iter_non_code_lines(text: str) -> list[tuple[int, str]]:
@@ -325,31 +357,111 @@ def _matches_json_type(val: Any, json_type: str) -> bool:
     raise AssertionError(f"Unknown JSON Schema type: {json_type}")
 
 
-def test_expected_files_exist_no_poc_drift_and_readme_count() -> None:
-    """Verify 21-file deliverable parity, zero poc/ drift, and README count."""
-    missing = [rel for rel in EXPECTED_TRACKED_FILES if not (REPO_ROOT / rel).is_file()]
-    assert not missing, f"Missing expected deliverable files: {missing}"
-
-    assert not (REPO_ROOT / "poc").exists(), "Track B poc/ directory must not exist in Track A repo"
+def test_expected_track_a_and_track_b_deliverables_and_readme_count() -> None:
+    """Verify all 21 Track A files, required Track B poc/ deliverables, zero build artifacts, and README count."""
+    required = sorted(set(EXPECTED_TRACK_A_FILES) | set(REQUIRED_TRACK_B_FILES))
+    missing_disk = [rel for rel in required if not (REPO_ROOT / rel).is_file()]
+    assert not missing_disk, f"Missing required deliverable files: {missing_disk}"
 
     tracked = _git_ls_files()
-    assert not any(p.startswith("poc/") for p in tracked), "Found tracked poc/ file"
-    assert tracked == EXPECTED_TRACKED_FILES, (
-        f"git ls-files mismatch: extra={sorted(set(tracked) - set(EXPECTED_TRACKED_FILES))}, "
-        f"missing={sorted(set(EXPECTED_TRACKED_FILES) - set(tracked))}"
-    )
+    tracked_set = set(tracked)
+    missing_git = [rel for rel in required if rel not in tracked_set]
+    assert not missing_git, f"Required files not tracked in git: {missing_git}"
+
+    banned_prefixes = ("target/", "poc/target/", ".pytest_cache/", "__pycache__/")
+    leaked_artifacts = [p for p in tracked if p.startswith(banned_prefixes)]
+    assert not leaked_artifacts, f"Build/cache artifacts tracked in git: {leaked_artifacts}"
 
     readme = README_PATH.read_text(encoding="utf-8")
     m = re.search(r"Total tracked deliverables:\s*(\d+)\s*files\.", readme)
     assert m is not None, "README.md missing 'Total tracked deliverables: N files.'"
-    assert int(m.group(1)) == len(EXPECTED_TRACKED_FILES) == 21
+    assert int(m.group(1)) == len(tracked), (
+        f"README declares {m.group(1)} tracked files, git ls-files has {len(tracked)}"
+    )
+
+
+def test_track_b_license_boundaries_unsafe_forbid_configs_and_ci_sha_pins() -> None:
+    """Enforce ADR 0001, ADR 0006, ADR 0008, ADR 0009, and ADR 0010 invariants across Track B files."""
+    # 1. .gitattributes LF enforcement.
+    gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "* text=auto eol=lf" in gitattrs
+
+    # 2. Parse all Track B TOML configs with stdlib tomllib.
+    for rel in (
+        "poc/Cargo.toml",
+        "poc/deny.toml",
+        "poc/rust-toolchain.toml",
+        "poc/config/vector/vector.toml",
+        "poc/config/statime/ntp.toml",
+    ):
+        tomllib.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
+
+    # 3. Verify Rust Edition 2024, MSRV 1.98.0, and zero unsafe in safe workspace crates (ADR 0009).
+    ws_toml = tomllib.loads((REPO_ROOT / "poc/Cargo.toml").read_text(encoding="utf-8"))
+    assert ws_toml["workspace"]["package"]["edition"] == "2024"
+    assert ws_toml["workspace"]["package"]["rust-version"] == "1.98.0"
+    assert ws_toml["workspace"]["lints"]["rust"]["unsafe_code"] == "forbid"
+
+    crate_roots = sorted((REPO_ROOT / "poc/crates").glob("*/src/*.rs"))
+    assert len(crate_roots) >= 11
+    for rs_path in crate_roots:
+        if rs_path.name in ("lib.rs", "main.rs"):
+            first_line = rs_path.read_text(encoding="utf-8").splitlines()[0]
+            assert first_line == "#![forbid(unsafe_code)]", (
+                f"{rs_path.relative_to(REPO_ROOT)} must start with #![forbid(unsafe_code)]"
+            )
+
+    # 4. Docker Compose license hygiene: zero archived AGPL-3.0 MinIO, no :latest tags (ADR 0001/0005/0006).
+    compose = (REPO_ROOT / "poc/docker-compose.yml").read_text(encoding="utf-8")
+    for line in compose.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("image:"):
+            assert "minio/" not in stripped.lower(), f"Archived AGPL-3.0 MinIO banned: {stripped}"
+            assert not stripped.endswith(":latest"), f"Mutable :latest image tag forbidden: {stripped}"
+    assert "rustfs/rustfs:1.0.7" in compose
+
+    # 5. Statime crates.io collision guard (ADR 0010 Box 5) & deny.toml allowlist.
+    deny = tomllib.loads((REPO_ROOT / "poc/deny.toml").read_text(encoding="utf-8"))
+    for lic in ("Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "MPL-2.0", "OpenSSL"):
+        assert lic in deny["licenses"]["allow"], f"Missing required ADR 0009 license `{lic}` in deny.toml"
+    banned_names = {entry["name"] for entry in deny["bans"]["deny"]}
+    assert {"statime", "suricata"}.issubset(banned_names)
+
+    # 6. Full 40-char commit SHA pinning on every GitHub Action in CI (ADR 0006 Section 1.2).
+    ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    uses_matches = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", ci_text, re.MULTILINE)
+    assert len(uses_matches) >= 5, "Expected >= 5 GitHub Actions uses: entries in ci.yml"
+    sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    unpinned = [u for u in uses_matches if not sha_pin_re.match(u)]
+    assert not unpinned, f"GitHub Actions not pinned to 40-char SHA: {unpinned}"
+
+    # 7. Sample telemetry fixtures parse cleanly (OCSF v1.9.0 & all 5 CBOM feeds).
+    ocsf_lines = [
+        json.loads(line)
+        for line in (REPO_ROOT / "poc/data/sample_ocsf_24h.ndjson").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(ocsf_lines) >= 10
+    assert all(row["ocsf_version"] == "1.9.0" for row in ocsf_lines)
+
+    cbom_rows = json.loads((REPO_ROOT / "poc/data/sample_cbom_feeds.json").read_text(encoding="utf-8"))
+    feeds = {row["source_feed"] for row in cbom_rows}
+    assert feeds == {
+        "zeek_passive_wire",
+        "host_telemetry",
+        "active_ct_probe",
+        "pki_id_api",
+        "ci_cd_adapter",
+    }
 
 
 def test_formatting_invariants_across_all_deliverables() -> None:
     """Enforce zero CR/CRLF, zero tabs, zero trailing spaces, EOF LF, and <=120-char Python lines."""
     issues: list[str] = []
-    for rel in EXPECTED_TRACKED_FILES:
+    for rel in _git_ls_files():
         path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
         raw = path.read_bytes()
         if b"\r" in raw:
             issues.append(f"{rel}: contains CR/CRLF bytes")

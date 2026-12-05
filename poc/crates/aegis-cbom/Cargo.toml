@@ -1,0 +1,17 @@
+[package]
+name = "aegis-cbom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "5-feed CycloneDX 1.7 (ECMA-424) CBOM normalizer and dimensionally valid Mosca PQC prioritization engine"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

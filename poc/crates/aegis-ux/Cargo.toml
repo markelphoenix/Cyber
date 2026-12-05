@@ -1,0 +1,18 @@
+[package]
+name = "aegis-ux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ADR 0007 plug-and-play operator experience: ActionCard + <2s Undo, 3-question wizard, LLM spend cap, progressive views"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-autonomy.workspace = true
+aegis-cbom.workspace = true
+aegis-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

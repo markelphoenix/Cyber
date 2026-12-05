@@ -1,0 +1,24 @@
+# Multi-stage Rust 1.98.0 container build for AegisMesh v2 Track B (`aegis-mcpd`, `aegisctl`).
+# Pin base image tags to immutable `@sha256:...` digests before production deployment (ADR 0006).
+
+FROM rust:1.98.0-slim-bookworm AS builder
+WORKDIR /workspace
+
+# Preserve relative layout so `include_str!("../../../../docs/schemas/...")` resolves cleanly.
+COPY docs/schemas ./docs/schemas
+COPY poc ./poc
+
+WORKDIR /workspace/poc
+RUN cargo build --release --locked --bin aegis-mcpd --bin aegisctl
+
+FROM debian:bookworm-slim AS runtime
+RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin aegis
+COPY --from=builder /workspace/poc/target/release/aegis-mcpd /usr/local/bin/aegis-mcpd
+COPY --from=builder /workspace/poc/target/release/aegisctl /usr/local/bin/aegisctl
+COPY poc/policies/mcp_policy.cel /etc/aegismesh/mcp_policy.cel
+COPY poc/data /etc/aegismesh/data
+
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/aegis-mcpd"]
+CMD ["--serve-http", "0.0.0.0:8080"]

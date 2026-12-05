@@ -1,0 +1,66 @@
+# AegisMesh v2 Track B cargo-deny policy (ADR 0001 + ADR 0009 + ADR 0010).
+# Run via: cargo deny check --manifest-path poc/Cargo.toml
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# ADR 0001 / ADR 0009 permissive open-core license allowlist, plus strictly permissive
+# transitive dependencies verified via `cargo metadata --locked`:
+#   - Unicode-3.0: ICU/IDNA Unicode data tables
+#   - Zlib: `foldhash` (pulled by `hashbrown`)
+#   - BlueOak-1.0.0: `minicbor*` (pulled by `veraison/rust-ear v0.6.0` -> `cmw`)
+# Zero AGPL/GPL/LGPL-only/SSPL/ELv2/BSL-only/CDDL/FoxIO crates exist in Cargo.lock.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# Reference template per ADR 0009 Section 4 when Phase 2 links temporalio/sdk-rust v1.3.0:
+# All 9 published temporalio-* crates report non-standard crates.io license metadata
+# despite MIT root licensing in `LICENSE.txt` (NOT `LICENSE`):
+#   temporalio-aws-s3driver, temporalio-client, temporalio-common,
+#   temporalio-common-wasm, temporalio-macros, temporalio-protos,
+#   temporalio-sdk, temporalio-sdk-core, temporalio-workflow
+# Populate the exact u32 hex hash emitted by `cargo deny check licenses` when adding them:
+#
+# [[licenses.clarify]]
+# name = "temporalio-sdk"
+# expression = "MIT"
+# license-files = [{ path = "LICENSE.txt", hash = 0x00000000 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    # ADR 0010 Box 5 crates.io collision guard: statime 0.5.x is pendulum-project PTP,
+    # NOT trifectatechfoundation/statime RFC 8915 NTS/NTP (use `ntpd = "1.9.0"` instead).
+    { name = "statime", version = "<= 0.5.99", reason = "Use `ntpd = \"1.9.0\"` for RFC 8915 NTS/NTP (ADR 0010 Box 5)" },
+    # ADR 0001 banned native C/copyleft links (must remain out-of-process if ever deployed).
+    { name = "suricata", reason = "GPLv2: Suricata 8 must run strictly out-of-process (ADR 0001)" },
+    # Note: `openssl-sys` (MIT) is NOT linked into any runtime binary, but is pulled on Linux
+    # strictly as a build-dependency of `ear 0.6.0 -> cmw 0.1.2 -> reqwest -> native-tls`.
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

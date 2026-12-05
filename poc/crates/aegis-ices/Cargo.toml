@@ -1,0 +1,21 @@
+[package]
+name = "aegis-ices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plane 1 API ICES email parser and DKIMv2 ML-DSA-44 authentication worker (mail-parser 1.0.4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-core.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+fips204.workspace = true
+mail-parser.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

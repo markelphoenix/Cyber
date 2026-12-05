@@ -1,3 +1,8 @@
+# Rust / Cargo build outputs (Cargo.lock is committed per ADR 0009)
+target/
+poc/target/
+**/*.rs.bk
+
 # Python
 __pycache__/
 *.py[cod]
@@ -24,7 +29,7 @@ htmlcov/
 *.pfx
 
 # Data volumes, lakehouse outputs, and packet captures
-data/
+/data/
 *.parquet
 *.duckdb
 *.duckdb.wal

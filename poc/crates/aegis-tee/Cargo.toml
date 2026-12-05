@@ -1,0 +1,20 @@
+[package]
+name = "aegis-tee"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fail-closed Trustee v0.23.0 / veraison rust-ear v0.6.0 EAR draft-04 composite CPU+GPU JWT verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+aegis-core.workspace = true
+base64.workspace = true
+ear.workspace = true
+p256.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,131 @@
+# AegisMesh v2 Plane 4 Vector pipeline (MPL-2.0) — ADR 0005 Sections 3, 5, and 6.
+# Features: bounded disk WAL, priority shedding (CRITICAL/honeypot/3002/1007 preserved),
+# dead-letter queue (DLQ) for malformed events, OCSF v1.9.0 normalization, and pre-egress
+# VRL PII/secret tokenization before outbound Tier-B CaMeL cloud Q-LLM triage.
+
+data_dir = "/var/lib/vector"
+
+[api]
+enabled = false
+
+[sources.ocsf_http_ingest]
+type = "http_server"
+address = "0.0.0.0:8686"
+encoding = "json"
+path = "/v1/events"
+
+[sources.sample_file_ingest]
+type = "file"
+include = ["/etc/vector/sample_ocsf_24h.ndjson"]
+read_from = "beginning"
+
+[transforms.parse_and_normalize_ocsf]
+type = "remap"
+inputs = ["ocsf_http_ingest", "sample_file_ingest"]
+drop_on_error = false
+reroute_dropped = true
+source = '''
+if is_string(.message) {
+  parsed, err = parse_json(.message)
+  if err != null {
+    .dlq_reason = "invalid_json"
+    .dlq_error = to_string(err)
+    abort
+  }
+  . = parsed
+}
+
+if !exists(.class_uid) || !is_integer(.class_uid) {
+  .dlq_reason = "missing_or_invalid_class_uid"
+  abort
+}
+
+.metadata.version = "1.9.0"
+.metadata.product.name = "AegisMesh v2"
+.metadata.product.vendor_name = "AegisMesh"
+.schema_epoch = 1
+.ingested_at = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%SZ")
+.severity_upper = upcase(to_string(.severity) ?? "LOW")
+'''
+
+[transforms.route_priority]
+type = "route"
+inputs = ["parse_and_normalize_ocsf"]
+
+[transforms.route_priority.route]
+# Priority tier: preserve CRITICAL alerts, honeypot triggers, Auth (3002), Process (1007), MCP/A2A (9001).
+high_priority = '''
+  .severity_upper == "CRITICAL" ||
+  .class_uid == 3002 ||
+  .class_uid == 1007 ||
+  .class_uid == 9001 ||
+  includes(["export_payroll_csv", "dump_aws_iam_keys"], to_string(.tool_name) ?? "")
+'''
+# Sheddable verbose tier: benign DNS (4003) / HTTP (4002) / Net (4001) telemetry.
+verbose_sheddable = '''
+  .severity_upper != "CRITICAL" &&
+  .class_uid != 3002 &&
+  .class_uid != 1007 &&
+  .class_uid != 9001
+'''
+
+[transforms.vrl_pii_tokenize_pre_egress]
+type = "remap"
+inputs = ["route_priority.high_priority"]
+source = '''
+raw_summary = to_string(.summary) ?? ""
+# Irreversibly redact cloud keys, GitHub/API tokens, bearer JWTs, and PEM private keys.
+s = replace(raw_summary, r'(?s)-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----.*?-----END [A-Z0-9 ]+ PRIVATE KEY-----', "<TOKEN_REDACTED>")
+s = replace(s, r'AKIA[0-9A-Z]{16}', "<TOKEN_REDACTED>")
+s = replace(s, r'gh[pousr]_[A-Za-z0-9]{20,}', "<TOKEN_REDACTED>")
+s = replace(s, r'sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}', "<TOKEN_REDACTED>")
+s = replace(s, r'Bearer\s+[A-Za-z0-9._-]{20,}', "<TOKEN_REDACTED>")
+# Replace regulated PII deterministically before outbound cloud Q-LLM egress.
+s = replace(s, r'(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b', "<EMAIL_TOKEN>")
+s = replace(s, r'\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b', "<SSN_TOKEN>")
+s = replace(s, r'\b(?:4[0-9]{3}|5[1-5][0-9]{2})[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b', "<PAN_TOKEN>")
+.summary = s
+.pii_tokenized = true
+'''
+
+# Priority sink: bounded disk WAL with backpressure block so CRITICAL records are not silently dropped.
+[sinks.clickhouse_priority]
+type = "clickhouse"
+inputs = ["route_priority.high_priority"]
+endpoint = "http://clickhouse:8123"
+database = "aegismesh_ocsf"
+table = "ocsf_events_v1_9"
+skip_unknown_fields = true
+
+[sinks.clickhouse_priority.buffer]
+type = "disk"
+max_size = 536870912
+when_full = "block"
+
+# Verbose sink: bounded disk WAL dropping newest verbose debug rows under saturation.
+[sinks.clickhouse_verbose]
+type = "clickhouse"
+inputs = ["route_priority.verbose_sheddable"]
+endpoint = "http://clickhouse:8123"
+database = "aegismesh_ocsf"
+table = "ocsf_events_v1_9"
+skip_unknown_fields = true
+
+[sinks.clickhouse_verbose.buffer]
+type = "disk"
+max_size = 268435456
+when_full = "drop_newest"
+
+# Tokenized egress stream intended for Tier-B CaMeL Q-LLM (zero raw PII/secrets).
+[sinks.camel_tokenized_file]
+type = "file"
+inputs = ["vrl_pii_tokenize_pre_egress"]
+path = "/var/lib/vector/camel-tokenized-%Y-%m-%d.ndjson"
+encoding.codec = "json"
+
+# Dead-letter queue for malformed/unparseable events (never silently dropped).
+[sinks.dlq_quarantine]
+type = "file"
+inputs = ["parse_and_normalize_ocsf.dropped"]
+path = "/var/lib/vector/dlq-%Y-%m-%d.ndjson"
+encoding.codec = "json"
