@@ -236,7 +236,8 @@ jobs:
           policy_path="$PWD/poc/policies/mcp_policy.cel"
           cd "$tmpdir"
           go mod init aegis-cel-check
-          go get github.com/google/cel-go@v0.30.0
+          go get github.com/google/cel-go/cel@v0.30.0
+          go mod tidy
           go run main.go "$policy_path"
       - name: Validate Statime / ntpd-rs v1.9.0 NTS config (SHA-256 verified binary)
         run: |
