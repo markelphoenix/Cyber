@@ -1,0 +1,433 @@
+"""Unit and CLI tests for tools/tco_calculator.py.
+
+Verifies every published December 2026 reference figure from the AegisMesh v2
+design plan alongside edge cases, DP optimizer optimality, and CLI formats.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import tco_calculator as calc  # noqa: E402
+
+
+class TestSoftwareComparison1000Endpoints:
+    """Section 6.1: 1,000 endpoints (800 WS + 200 Srv), 3-year list prices."""
+
+    def test_reference_totals(self) -> None:
+        rows, dcu = calc.calculate_software_comparison(workstations=800, servers=200)
+        by_prefix = {r.platform.split("(")[0].strip() + "|" + r.platform: r for r in rows}
+
+        def find(substr: str) -> calc.SoftwareRow:
+            matches = [r for r in rows if substr in r.platform]
+            assert len(matches) == 1, f"Expected 1 match for {substr!r}, got {len(matches)}"
+            return matches[0]
+
+        def_p1 = find("Srv Plan 1")
+        assert calc.round_half_up_int(def_p1.annual_list_usd) == 61_693
+        assert calc.round_half_up_int(def_p1.horizon_list_usd) == 185_080
+
+        def_p2 = find("Srv Plan 2 PAYG")
+        assert calc.round_half_up_int(def_p2.annual_list_usd) == 84_960
+        assert calc.round_half_up_int(def_p2.horizon_list_usd) == 254_880
+        assert "36,500 GB/yr" in def_p2.notes
+        assert "3,042 GB/mo" in def_p2.notes
+
+        def_dcu = find("Optimal DCU Commit")
+        assert calc.round_half_up_int(def_dcu.annual_list_usd) == 80_260
+        assert calc.round_half_up_int(def_dcu.horizon_list_usd) == 240_780
+        assert dcu.tiers_selected == {"Tier 3 (25k)": 1, "Tier 2 (10k)": 1}
+        assert dcu.remainder_payg_usd == pytest.approx(40.0, abs=1e-6)
+        assert dcu.effective_discount_pct == pytest.approx(13.41324, abs=1e-3)
+
+        trend_mixed = find("Essentials @ 65 + 200 Pro @ 300")
+        assert calc.round_half_up_int(trend_mixed.annual_list_usd) == 112_000
+        assert calc.round_half_up_int(trend_mixed.horizon_list_usd) == 336_000
+
+        trend_ess = find("All-Essentials")
+        assert calc.round_half_up_int(trend_ess.annual_list_usd) == 65_000
+        assert calc.round_half_up_int(trend_ess.horizon_list_usd) == 195_000
+
+        huntress_edr = find("Huntress Managed EDR")
+        assert calc.round_half_up_int(huntress_edr.annual_list_usd) == 107_880
+        assert calc.round_half_up_int(huntress_edr.horizon_list_usd) == 323_640
+
+        huntress_bundle = find("Huntress Full MSRP Bundle")
+        assert calc.round_half_up_int(huntress_bundle.horizon_list_usd) == 605_880
+
+        s1_comp = find("SentinelOne Singularity Complete")
+        assert calc.round_half_up_int(s1_comp.annual_list_usd) == 179_990
+        assert calc.round_half_up_int(s1_comp.horizon_list_usd) == 539_970
+
+        cs_ent = find("CrowdStrike Falcon Enterprise")
+        assert calc.round_half_up_int(cs_ent.annual_list_usd) == 184_990
+        assert calc.round_half_up_int(cs_ent.horizon_list_usd) == 554_970
+        assert len(by_prefix) == len(rows)
+
+    def test_ea_discount_does_not_double_discount_dcu_servers(self) -> None:
+        rows, dcu = calc.calculate_software_comparison(800, 200, discount_pct=30.0)
+        dcu_row = next(r for r in rows if "Optimal DCU Commit" in r.platform)
+        expected_annual_net = (800 * 5.20 * 12.0 * 0.70) + dcu.total_annual_usd
+        assert dcu_row.annual_net_usd == pytest.approx(expected_annual_net, abs=1e-6)
+
+
+class TestMultiScaleAllInTco:
+    """Section 6.2: 250 / 2,500 / 15,000 endpoints, 3-year all-in totals."""
+
+    @pytest.mark.parametrize(
+        ("endpoints", "expected"),
+        [
+            (
+                250,
+                {
+                    "MS Defender (MDE P2 + Srv Plan 1)": (46_270, 181_270),
+                    "MS Defender (MDE P2 + Srv Plan 2 PAYG)": (63_720, 198_720),
+                    "CrowdStrike Falcon Enterprise": (138_743, 273_743),
+                    "SentinelOne Singularity Complete": (134_993, 269_993),
+                    "SentinelOne Singularity Commercial": (172_493, 307_493),
+                    "TrendAI Vision One (EP Only, 65 cr)": (48_750, 183_750),
+                    "TrendAI Vision One (Full XDR Bundle)": (190_500, 325_500),
+                    "M365 E5 Full Suite (ref., WS users only)": (432_000, 432_000),
+                    "AegisMesh v2 Open-Core (target model)": (84_000, 354_000),
+                    "Pure DIY Open Source (excl. paid intel)": (60_000, 870_000),
+                },
+            ),
+            (
+                2_500,
+                {
+                    "MS Defender (MDE P2 + Srv Plan 1)": (462_701, 1_002_701),
+                    "MS Defender (MDE P2 + Srv Plan 2 PAYG)": (637_200, 1_177_200),
+                    "CrowdStrike Falcon Enterprise": (1_387_425, 1_927_425),
+                    "SentinelOne Singularity Complete": (1_349_925, 1_889_925),
+                    "SentinelOne Singularity Commercial": (1_724_925, 2_264_925),
+                    "TrendAI Vision One (EP Only, 65 cr)": (487_500, 1_027_500),
+                    "TrendAI Vision One (Full XDR Bundle)": (1_557_000, 2_097_000),
+                    "M365 E5 Full Suite (ref., WS users only)": (4_320_000, 4_320_000),
+                    "AegisMesh v2 Open-Core (target model)": (594_000, 1_404_000),
+                    "Pure DIY Open Source (excl. paid intel)": (249_000, 1_869_000),
+                },
+            ),
+            (
+                15_000,
+                {
+                    "MS Defender (MDE P2 + Srv Plan 1)": (2_776_205, 4_126_205),
+                    "MS Defender (MDE P2 + Srv Plan 2 PAYG)": (3_823_200, 5_173_200),
+                    "CrowdStrike Falcon Enterprise": (8_324_550, 9_674_550),
+                    "SentinelOne Singularity Complete": (8_099_550, 9_449_550),
+                    "SentinelOne Singularity Commercial": (10_349_550, 11_699_550),
+                    "TrendAI Vision One (EP Only, 65 cr)": (2_925_000, 4_275_000),
+                    "TrendAI Vision One (Full XDR Bundle)": (9_255_000, 10_605_000),
+                    "M365 E5 Full Suite (ref., WS users only)": (25_920_000, 25_920_000),
+                    "AegisMesh v2 Open-Core (target model)": (2_820_000, 4_710_000),
+                    "Pure DIY Open Source (excl. paid intel)": (1_080_000, 4_320_000),
+                },
+            ),
+        ],
+    )
+    def test_anchor_scales(self, endpoints: int, expected: dict[str, tuple[int, int]]) -> None:
+        rows = calc.calculate_all_in_tco(endpoints)
+        by_name = {r.option: r for r in rows}
+        for name, (exp_non_fte, exp_all_in) in expected.items():
+            row = by_name[name]
+            assert calc.round_half_up_int(row.non_fte_total_usd) == exp_non_fte, f"{endpoints} {name} non_fte"
+            assert calc.round_half_up_int(row.all_in_total_usd) == exp_all_in, f"{endpoints} {name} all_in"
+
+    def test_discounted_commercial_spot_checks(self) -> None:
+        cs_2500_30 = next(
+            r for r in calc.calculate_all_in_tco(2_500, discount_pct=30.0) if r.option == "CrowdStrike Falcon Enterprise"
+        )
+        assert cs_2500_30.all_in_total_usd == pytest.approx(1_511_197.50, abs=0.01)
+
+        cs_15k_40 = next(
+            r for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0) if r.option == "CrowdStrike Falcon Enterprise"
+        )
+        assert cs_15k_40.all_in_total_usd == pytest.approx(6_344_730.00, abs=0.01)
+
+        trend_2500_35 = next(
+            r for r in calc.calculate_all_in_tco(2_500, discount_pct=35.0) if r.option == "TrendAI Vision One (Full XDR Bundle)"
+        )
+        assert trend_2500_35.all_in_total_usd == pytest.approx(1_552_050.00, abs=0.01)
+
+        trend_15k_40 = next(
+            r for r in calc.calculate_all_in_tco(15_000, discount_pct=40.0) if r.option == "TrendAI Vision One (Full XDR Bundle)"
+        )
+        assert trend_15k_40.all_in_total_usd == pytest.approx(6_903_000.00, abs=0.01)
+
+    def test_interpolation_and_extrapolation_monotonic(self) -> None:
+        sizes = [1, 100, 250, 1_000, 2_500, 8_000, 15_000, 30_000]
+        oc_totals = [
+            next(r for r in calc.calculate_all_in_tco(s) if "AegisMesh" in r.option).all_in_total_usd
+            for s in sizes
+        ]
+        diy_totals = [
+            next(r for r in calc.calculate_all_in_tco(s) if "DIY" in r.option).all_in_total_usd
+            for s in sizes
+        ]
+        assert oc_totals == sorted(oc_totals)
+        assert diy_totals == sorted(diy_totals)
+        assert oc_totals[0] < oc_totals[-1]
+
+
+class TestDefenderDcuOptimizer:
+    def test_zero_spend(self) -> None:
+        plan = calc.optimize_defender_dcu(0.0)
+        assert plan.total_annual_usd == 0.0
+        assert plan.committed_dcu == 0
+        assert plan.effective_discount_pct == 0.0
+        assert plan.tiers_selected == {}
+
+    def test_small_spend_stays_payg(self) -> None:
+        plan = calc.optimize_defender_dcu(1_200.0)
+        assert plan.committed_dcu == 0
+        assert plan.total_annual_usd == pytest.approx(1_200.0)
+        assert plan.savings_usd == 0.0
+
+    def test_over_purchase_beats_payg_above_4500(self) -> None:
+        plan = calc.optimize_defender_dcu(4_600.0)
+        assert plan.committed_dcu == 5_000
+        assert plan.total_annual_usd == pytest.approx(4_500.0)
+        assert plan.remainder_payg_usd == 0.0
+        assert plan.savings_usd == pytest.approx(100.0)
+
+    def test_exact_top_tier_350k(self) -> None:
+        plan = calc.optimize_defender_dcu(350_000.0)
+        assert plan.total_annual_usd == pytest.approx(273_000.0)
+        assert plan.effective_discount_pct == pytest.approx(22.0)
+        assert plan.tiers_selected == {"Tier 7 (350k)": 1}
+
+    def test_large_spend_bulk_peeling_is_fast_and_valid(self) -> None:
+        spend = 2_485_040.0
+        plan = calc.optimize_defender_dcu(spend)
+        assert plan.total_annual_usd < spend * 0.79
+        assert plan.savings_usd == pytest.approx(spend - plan.total_annual_usd, abs=1e-6)
+        assert plan.total_annual_usd == pytest.approx(plan.commit_cost_usd + plan.remainder_payg_usd, abs=1e-6)
+        assert plan.tiers_selected["Tier 7 (350k)"] >= 6
+
+    def test_matches_bruteforce_under_60k(self) -> None:
+        small_tiers = [(5_000, 4_500.0), (10_000, 8_800.0), (25_000, 21_500.0), (50_000, 42_000.0)]
+        for spend in (4_499.0, 4_501.0, 9_900.0, 14_999.0, 22_000.0, 35_040.0, 48_000.0):
+            best = spend
+            for c50 in range(2):
+                for c25 in range(4):
+                    for c10 in range(7):
+                        for c5 in range(4):
+                            cov = c50 * 50_000 + c25 * 25_000 + c10 * 10_000 + c5 * 5_000
+                            cost = c50 * 42_000 + c25 * 21_500 + c10 * 8_800 + c5 * 4_500
+                            total = cost + max(0.0, spend - cov)
+                            if total < best:
+                                best = total
+            assert small_tiers[0][0] == 5_000
+            assert calc.optimize_defender_dcu(spend).total_annual_usd == pytest.approx(best, abs=1e-6)
+
+
+class TestAnfwComparison:
+    """Section 6.3: AWS Network Firewall + Trend Cloud IPS (2 AZ, 730 h/mo)."""
+
+    def test_reference_volumes(self) -> None:
+        rows = calc.calculate_anfw_comparison((10.0, 50.0, 100.0))
+        expected = [
+            (10.0, 1_326.70, 47_761, 515.70, 811.00, 29_196, 132.99),
+            (50.0, 4_326.70, 155_761, 2_315.70, 2_011.00, 72_396, 665.47),
+            (100.0, 8_076.70, 290_761, 4_565.70, 3_511.00, 126_396, 1_331.07),
+        ]
+        for row, (tb, gross, gross_3y, waiver, net, net_3y, va) in zip(rows, expected):
+            assert row.monthly_tb == tb
+            assert row.gross_monthly_usd == pytest.approx(gross, abs=0.01)
+            assert calc.round_half_up_int(row.gross_horizon_usd) == gross_3y
+            assert row.nat_waiver_monthly_usd == pytest.approx(waiver, abs=0.01)
+            assert row.net_monthly_usd == pytest.approx(net, abs=0.01)
+            assert calc.round_half_up_int(row.net_horizon_usd) == net_3y
+            assert row.trend_va_monthly_usd == pytest.approx(va, abs=0.01)
+        assert rows[2].waiver_reduction_pct == pytest.approx(56.53, abs=0.02)
+
+    def test_zero_and_free_tier_boundary(self) -> None:
+        rows = calc.calculate_anfw_comparison((0.0, 0.005))
+        assert rows[0].trend_va_monthly_usd == 0.0
+        assert rows[1].trend_va_monthly_usd == 0.0  # 5.12 GiB < 10 GiB free allowance
+
+
+class TestPoissonLlmAndGpu:
+    """Section 6.4: Poisson prompt-cache triage and air-gapped GPU TCO."""
+
+    def test_poisson_miss_probabilities(self) -> None:
+        assert calc.poisson_cache_miss_prob(100.0, 300.0) == pytest.approx(0.7066, abs=1e-3)
+        assert calc.poisson_cache_miss_prob(100.0, 3_600.0) == pytest.approx(0.0155, abs=1e-3)
+        assert calc.poisson_cache_miss_prob(0.0, 300.0) == 1.0
+        assert calc.poisson_cache_miss_prob(100.0, 0.0) == 1.0
+
+    def test_model_monthly_costs(self) -> None:
+        haiku, gem_dec, gem_jan, sonnet = calc.LLM_MODELS
+
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(haiku, 100, None)) == 2.28
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(haiku, 100, 300)) == 3.74
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(haiku, 100, 3_600)) == 2.33
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(haiku, 2_500, 300)) == 57.01
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(haiku, 10_000, 300)) == 228
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(haiku, 10_000, 300, output_tokens=4_000)) == 678
+
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_dec, 100, None)) == 17.10
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_dec, 100, 300)) == 25.69
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_jan, 100, 300)) == 51.37
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_dec, 2_500, 300)) == 427.55
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(gem_jan, 2_500, 300)) == 855.10
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_dec, 10_000, 300)) == 1_710
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_jan, 10_000, 300)) == 3_420
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(gem_jan, 10_000, 300, output_tokens=4_000)) == 10_170
+
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, None)) == 43.80
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, 300)) == 74.33
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 100, 3_600)) == 44.89
+        assert calc.round_half_up_cents(calc.calculate_llm_monthly_cost(sonnet, 2_500, 300)) == 1_095.18
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(sonnet, 10_000, 300)) == 4_380
+        assert calc.round_half_up_int(calc.calculate_llm_monthly_cost(sonnet, 10_000, 300, output_tokens=4_000)) == 13_380
+
+    def test_cascade_90_10_at_2500_per_day(self) -> None:
+        _, _, c5 = calc.calculate_cascade_monthly_cost(2_500.0, 300.0)
+        _, _, c1h = calc.calculate_cascade_monthly_cost(2_500.0, 3_600.0)
+        # Exact Poisson thinning on both tiers gives $206.15 ($0.02 above omitting Haiku's 0.04% miss tail)
+        assert calc.round_half_up_cents(c5) == 206.15
+        assert calc.round_half_up_cents(c1h) == 160.81
+
+    def test_air_gapped_gpu_tco(self) -> None:
+        usd_kw_yr, rows = calc.calculate_gpu_tco()
+        assert usd_kw_yr == pytest.approx(1_471.68, abs=1e-6)
+        totals = [calc.round_half_up_int(r.total_horizon_usd) for r in rows]
+        monthly = [calc.round_half_up_int(r.monthly_amortized_usd) for r in rows]
+        assert totals == [16_649, 33_298, 77_947, 127_479]
+        assert monthly == [462, 925, 2_165, 3_541]
+
+
+class TestValidationAndEdgeCases:
+    def test_all_servers_and_all_workstations(self) -> None:
+        rows_srv, _ = calc.calculate_software_comparison(0, 200)
+        rows_ws, dcu_ws = calc.calculate_software_comparison(200, 0)
+        assert dcu_ws.total_annual_usd == 0.0
+        assert len(rows_srv) == len(rows_ws)
+
+    def test_invalid_inputs_raise_value_error(self) -> None:
+        with pytest.raises(ValueError):
+            calc.split_endpoints(0)
+        with pytest.raises(ValueError):
+            calc.split_endpoints(100, ws_ratio=1.2)
+        with pytest.raises(ValueError):
+            calc.split_endpoints(100, ws_ratio=math.nan)
+        with pytest.raises(ValueError):
+            calc.split_endpoints(100, workstations=50, servers=None)
+        with pytest.raises(ValueError):
+            calc.split_endpoints(100, workstations=0, servers=0)
+        with pytest.raises(ValueError):
+            calc.optimize_defender_dcu(-1.0)
+        with pytest.raises(ValueError):
+            calc.optimize_defender_dcu(math.inf)
+        with pytest.raises(ValueError):
+            calc.calculate_software_comparison(10, 10, discount_pct=105.0)
+        with pytest.raises(ValueError):
+            calc.calculate_software_comparison(10, 10, years=0)
+        with pytest.raises(ValueError):
+            calc.calculate_anfw_comparison((-5.0,))
+        with pytest.raises(ValueError):
+            calc.calculate_anfw_comparison((10.0,), az_count=0)
+        with pytest.raises(ValueError):
+            calc.poisson_cache_miss_prob(-1.0, 300.0)
+        with pytest.raises(ValueError):
+            calc.calculate_gpu_tco(pue=0.9)
+        with pytest.raises(ValueError):
+            calc.calculate_all_in_tco(1_000, hours_per_year=0.0)
+        with pytest.raises(ValueError):
+            calc.calculate_all_in_tco(1_000, hours_per_year=math.nan)
+
+    def test_custom_hours_and_tokens_render_dynamically(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "tco_calculator.py"), "--endpoints", "100", "--hours-per-month", "720"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "720 h/mo (8,640 h/yr)" in proc.stdout
+
+        proc_llm = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "tco_calculator.py"), "--llm", "--output-tokens", "500"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_llm.returncode == 0, proc_llm.stderr
+        assert "500 / 2,000 out" in proc_llm.stdout
+        assert "$206.15/mo" not in proc_llm.stdout
+
+
+class TestCliExecution:
+    script = str(REPO_ROOT / "tools" / "tco_calculator.py")
+
+    def test_markdown_endpoints_1000(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--endpoints", "1000", "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "$240,780" in proc.stdout
+        assert "$336,000" in proc.stdout
+        assert "$554,970" in proc.stdout
+
+    def test_markdown_scale_matrix(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--scale-matrix", "--format", "markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "$181,270" in proc.stdout
+        assert "$1,404,000" in proc.stdout
+        assert "$4,710,000" in proc.stdout
+        assert "$3,511.00" in proc.stdout
+        assert "$206.15" in proc.stdout
+        assert "$16,649" in proc.stdout
+
+    def test_csv_single_section_parses_cleanly(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--endpoints", "1000", "--discount", "30", "--format", "csv"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        reader = list(csv.DictReader(io.StringIO(proc.stdout)))
+        assert len(reader) == 11
+        assert all(row["section"] == "software" for row in reader)
+
+    def test_json_all_sections_valid(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--all", "--alerts-per-day", "2500", "--ttl-seconds", "3600", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert set(data.keys()) == {"software_comparison", "scale_matrix", "anfw", "llm_triage", "gpu_tco"}
+        assert data["llm_triage"]["cascade_90_10_2500_day_1h_usd"] == 160.81
+
+    def test_invalid_cli_returns_exit_code_2(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, self.script, "--endpoints", "0"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "error:" in proc.stderr

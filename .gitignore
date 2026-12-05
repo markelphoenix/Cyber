@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Data volumes, lakehouse outputs, and packet captures
+data/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.pcap
+*.pcapng
+clickhouse-data/
+clickhouse-logs/
+
+# Logs and temporary artifacts
+*.log
+tmp/
+temp/
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
