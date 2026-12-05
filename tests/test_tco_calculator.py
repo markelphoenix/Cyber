@@ -607,3 +607,196 @@ class TestCliExecution:
             )
             assert proc.returncode == 2, f"Expected rc=2 for {argv}, got {proc.returncode}"
             assert "error:" in proc.stderr
+
+
+class TestValidationAndCamelExtensions:
+    """G-12 additive CLI flags: --validation and --camel-calls-per-alert."""
+
+    script = str(REPO_ROOT / "tools" / "tco_calculator.py")
+
+    def test_camel_multiplier_scales_cost_preserving_per_prefix_miss_rate(self) -> None:
+        haiku = calc.LLM_MODELS[0]
+        base = calc.calculate_llm_monthly_cost(haiku, 100.0, 300.0)
+        dual = calc.calculate_llm_monthly_cost(haiku, 100.0, 300.0, camel_calls_per_alert=2.0)
+        assert dual == pytest.approx(base * 2.0, abs=1e-9)
+
+        frac = calc.calculate_llm_monthly_cost(haiku, 2_500.0, 3_600.0, camel_calls_per_alert=1.5)
+        base_2500 = calc.calculate_llm_monthly_cost(haiku, 2_500.0, 3_600.0)
+        assert frac == pytest.approx(base_2500 * 1.5, abs=1e-9)
+
+        _, _, c5_base = calc.calculate_cascade_monthly_cost(2_500.0, 300.0)
+        _, _, c5_dual = calc.calculate_cascade_monthly_cost(
+            2_500.0, 300.0, camel_calls_per_alert=2.0
+        )
+        assert c5_dual == pytest.approx(c5_base * 2.0, abs=1e-9)
+
+        for bad in (0.0, -1.0, math.nan, math.inf):
+            with pytest.raises(ValueError):
+                calc.calculate_llm_monthly_cost(haiku, 100.0, 300.0, camel_calls_per_alert=bad)
+
+    def test_validation_tco_unit_math_and_boundaries(self) -> None:
+        rows = calc.calculate_validation_tco()
+        assert len(rows) == 1 + len(calc.LLM_MODELS)
+        det = rows[0]
+        assert det.host_monthly_usd == pytest.approx(350.0)
+        assert det.llm_monthly_usd == 0.0
+        assert det.total_horizon_usd == pytest.approx(350.0 * 36)
+
+        # Haiku: 4 * (1.5 * 0.10 + 0.3 * 0.50) = 4 * 0.30 = $1.20/mo
+        haiku_row = rows[1]
+        assert haiku_row.llm_monthly_usd == pytest.approx(1.20, abs=1e-9)
+        assert haiku_row.total_monthly_usd == pytest.approx(351.20, abs=1e-9)
+
+        # Sonnet: 4 * (1.5 * 2.00 + 0.3 * 10.00) = 4 * 6.00 = $24.00/mo
+        sonnet_row = rows[4]
+        assert sonnet_row.llm_monthly_usd == pytest.approx(24.00, abs=1e-9)
+        assert sonnet_row.total_horizon_usd == pytest.approx(374.00 * 36, abs=1e-6)
+
+        # Optional user-supplied PTaaS quote row + zero host/campaign boundary
+        rows_q = calc.calculate_validation_tco(
+            hosts=0, campaigns_per_month=0.0, years=2, ptaas_annual_usd=48_000.0
+        )
+        assert len(rows_q) == 2 + len(calc.LLM_MODELS)
+        assert rows_q[0].total_monthly_usd == 0.0
+        quote_row = rows_q[-1]
+        assert quote_row.ptaas_monthly_usd == pytest.approx(4_000.0)
+        assert quote_row.total_horizon_usd == pytest.approx(96_000.0)
+
+    def test_validation_tco_invalid_inputs(self) -> None:
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(hosts=-1)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(host_monthly_usd=-10.0)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(host_monthly_usd=math.nan)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(campaigns_per_month=-0.5)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(input_tokens_per_campaign=-1)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(output_tokens_per_campaign=-1)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(years=0)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(ptaas_annual_usd=-1.0)
+        with pytest.raises(ValueError):
+            calc.calculate_validation_tco(ptaas_annual_usd=math.inf)
+
+    def test_cli_validation_markdown_csv_json_and_opt_in_all(self) -> None:
+        p_md = subprocess.run(
+            [sys.executable, self.script, "--validation", "--val-ptaas-annual-usd", "45000"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_md.returncode == 0, p_md.stderr
+        assert "Plane 6 autonomous validation cost model" in p_md.stdout
+        assert "$135,000" in p_md.stdout
+
+        p_csv = subprocess.run(
+            [sys.executable, self.script, "--validation", "--format", "csv"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_csv.returncode == 0, p_csv.stderr
+        rows = list(csv.DictReader(io.StringIO(p_csv.stdout)))
+        assert len(rows) == 5
+        assert all(r["section"] == "validation" for r in rows)
+
+        p_json = subprocess.run(
+            [
+                sys.executable,
+                self.script,
+                "--all",
+                "--validation",
+                "--val-hosts",
+                "2",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_json.returncode == 0, p_json.stderr
+        data = json.loads(p_json.stdout)
+        assert "validation" in data
+        assert data["validation"]["hosts"] == 2
+        assert "camel_calls_per_alert" not in data["llm_triage"]
+
+    def test_cli_camel_calls_per_alert_formats_and_errors(self) -> None:
+        p_md = subprocess.run(
+            [sys.executable, self.script, "--camel-calls-per-alert", "2"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_md.returncode == 0, p_md.stderr
+        assert "CaMeL multiplier: `2x`" in p_md.stdout
+        assert "$206.15/mo" not in p_md.stdout
+
+        p_csv = subprocess.run(
+            [
+                sys.executable,
+                self.script,
+                "--alerts-per-day",
+                "100",
+                "--camel-calls-per-alert",
+                "2",
+                "--format",
+                "csv",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_csv.returncode == 0, p_csv.stderr
+        rows = list(csv.DictReader(io.StringIO(p_csv.stdout)))
+        assert len(rows) == 5
+        assert all(r["camel_calls_per_alert"] == "2" for r in rows)
+
+        p_json = subprocess.run(
+            [
+                sys.executable,
+                self.script,
+                "--llm",
+                "--alerts-per-day",
+                "2500",
+                "--ttl-seconds",
+                "3600",
+                "--camel-calls-per-alert",
+                "2",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_json.returncode == 0, p_json.stderr
+        llm_data = json.loads(p_json.stdout)["llm_triage"]
+        assert llm_data["camel_calls_per_alert"] == 2.0
+        assert llm_data["cascade_90_10_2500_day_5m_usd"] == 412.31
+        assert llm_data["cascade_90_10_2500_day_1h_usd"] == 321.61
+        assert llm_data["cascade_90_10_custom"]["ttl_custom_monthly_usd"] == 321.61
+
+        for bad_argv in (
+            ["--camel-calls-per-alert", "0"],
+            ["--camel-calls-per-alert", "-2"],
+            ["--camel-calls-per-alert", "nan"],
+            ["--camel-calls-per-alert", "inf"],
+            ["--validation", "--val-hosts", "-1"],
+            ["--validation", "--val-campaigns-per-month", "-1"],
+            ["--validation", "--val-input-tokens", "-5"],
+            ["--val-ptaas-annual-usd", "-100"],
+            ["--val-ptaas-annual-usd", "nan"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, self.script, *bad_argv],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 2, f"Expected rc=2 for {bad_argv}"
+            assert "error:" in proc.stderr

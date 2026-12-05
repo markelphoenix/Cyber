@@ -9,6 +9,7 @@ Implements the verified December 2026 cost models for AegisMesh v2:
 - AWS Network Firewall + Trend Cloud IPS gross vs. NAT Gateway waiver net costs
 - Tier-B SOC LLM triage cost under Poisson prompt-cache arrivals (5m vs. 1h TTL)
 - Air-gapped self-hosted GPU TCO (CapEx reference + PUE-adjusted power)
+- Optional Plane 6 autonomous validation cost model (Firecracker + tokens + quote)
 
 Standard library only. Commercial list prices reflect published late-2026 rates
 prior to negotiated enterprise agreement (EA) discounts (typically 25% to 55%).
@@ -34,6 +35,12 @@ DEFAULT_WS_RATIO = 0.80
 DEFAULT_FTE_ANNUAL_USD = 180_000.0
 DEFAULT_KWH_RATE = 0.12
 DEFAULT_PUE = 1.4
+DEFAULT_CAMEL_CALLS_PER_ALERT = 1.0
+DEFAULT_VAL_HOSTS = 1
+DEFAULT_VAL_HOST_MONTHLY_USD = 350.0
+DEFAULT_VAL_CAMPAIGNS_PER_MONTH = 4.0
+DEFAULT_VAL_INPUT_TOKENS = 1_500_000
+DEFAULT_VAL_OUTPUT_TOKENS = 300_000
 
 # Verified late-2026 published unit rates (USD, pre-EA discount)
 MDE_P2_MONTHLY_PER_USER = 5.20
@@ -281,6 +288,19 @@ class GpuTcoRow:
     power_horizon_usd: float
     total_horizon_usd: float
     monthly_amortized_usd: float
+
+
+@dataclass(frozen=True)
+class ValidationCostRow:
+    """Monthly and horizon Plane 6 continuous autonomous validation cost row."""
+
+    profile: str
+    host_monthly_usd: float
+    llm_monthly_usd: float
+    ptaas_monthly_usd: float
+    total_monthly_usd: float
+    total_horizon_usd: float
+    notes: str
 
 
 def round_half_up_int(value: float) -> int:
@@ -909,17 +929,24 @@ def calculate_llm_monthly_cost(
     output_tokens: int = 1_000,
     days_per_month: float = DEFAULT_DAYS_PER_MONTH,
     write_multiplier: float | None = None,
+    camel_calls_per_alert: float = DEFAULT_CAMEL_CALLS_PER_ALERT,
 ) -> float:
     """Compute monthly Tier-B triage API spend (USD) for one model.
 
     Pass ttl_seconds=None to evaluate the naive 100% cache-hit baseline.
+    When camel_calls_per_alert > 1 (e.g. 2.0 for separate Q-LLM and P-LLM calls),
+    each role keeps an independent system-prompt prefix arriving at alerts_per_day,
+    so P(miss) remains poisson_cache_miss_prob(alerts_per_day, ttl_seconds).
     """
     _require_finite("alerts_per_day", alerts_per_day)
     _require_finite("days_per_month", days_per_month)
+    _require_finite("camel_calls_per_alert", camel_calls_per_alert)
     if alerts_per_day < 0:
         raise ValueError(f"alerts_per_day must be >= 0, got {alerts_per_day}")
     if days_per_month <= 0:
         raise ValueError(f"days_per_month must be > 0, got {days_per_month}")
+    if camel_calls_per_alert <= 0:
+        raise ValueError(f"camel_calls_per_alert must be > 0, got {camel_calls_per_alert}")
     if prefix_tokens < 0 or fresh_input_tokens < 0 or output_tokens < 0:
         raise ValueError("Token counts must be non-negative.")
 
@@ -948,7 +975,7 @@ def calculate_llm_monthly_cost(
         + fresh_input_tokens * model.input_per_mtok
         + output_tokens * model.output_per_mtok
     ) / 1_000_000.0
-    return alerts_per_day * days_per_month * cost_per_alert
+    return alerts_per_day * days_per_month * cost_per_alert * camel_calls_per_alert
 
 
 def calculate_cascade_monthly_cost(
@@ -961,6 +988,7 @@ def calculate_cascade_monthly_cost(
     fresh_input_tokens: int = 2_000,
     output_tokens: int = 1_000,
     days_per_month: float = DEFAULT_DAYS_PER_MONTH,
+    camel_calls_per_alert: float = DEFAULT_CAMEL_CALLS_PER_ALERT,
 ) -> tuple[float, float, float]:
     """Compute exact monthly cost for a two-tier fast/strong LLM cascade.
 
@@ -980,6 +1008,7 @@ def calculate_cascade_monthly_cost(
         fresh_input_tokens,
         output_tokens,
         days_per_month,
+        camel_calls_per_alert=camel_calls_per_alert,
     )
     strong_cost = calculate_llm_monthly_cost(
         strong_model,
@@ -989,6 +1018,7 @@ def calculate_cascade_monthly_cost(
         fresh_input_tokens,
         output_tokens,
         days_per_month,
+        camel_calls_per_alert=camel_calls_per_alert,
     )
     return fast_cost, strong_cost, fast_cost + strong_cost
 
@@ -1032,6 +1062,88 @@ def calculate_gpu_tco(
             )
         )
     return usd_per_kw_yr, rows
+
+
+def calculate_validation_tco(
+    hosts: int = DEFAULT_VAL_HOSTS,
+    host_monthly_usd: float = DEFAULT_VAL_HOST_MONTHLY_USD,
+    campaigns_per_month: float = DEFAULT_VAL_CAMPAIGNS_PER_MONTH,
+    input_tokens_per_campaign: int = DEFAULT_VAL_INPUT_TOKENS,
+    output_tokens_per_campaign: int = DEFAULT_VAL_OUTPUT_TOKENS,
+    years: int = DEFAULT_YEARS,
+    ptaas_annual_usd: float | None = None,
+) -> list[ValidationCostRow]:
+    """Compute Plane 6 autonomous validation compute, token, and optional PTaaS TCO.
+
+    Uses conservative uncached standard API rates for multi-step campaign loops.
+    Commercial PTaaS platforms (NodeZero, XBOW, Pentera) are quote-only; pass
+    ptaas_annual_usd to include a user-supplied vendor quote without inventing MSRP.
+    """
+    _require_finite("host_monthly_usd", host_monthly_usd)
+    _require_finite("campaigns_per_month", campaigns_per_month)
+    if hosts < 0:
+        raise ValueError(f"val_hosts must be >= 0, got {hosts}")
+    if host_monthly_usd < 0:
+        raise ValueError(f"val_host_monthly_usd must be >= 0, got {host_monthly_usd}")
+    if campaigns_per_month < 0:
+        raise ValueError(f"val_campaigns_per_month must be >= 0, got {campaigns_per_month}")
+    if input_tokens_per_campaign < 0 or output_tokens_per_campaign < 0:
+        raise ValueError("Validation campaign token counts must be non-negative.")
+    if years < 1:
+        raise ValueError(f"years must be >= 1, got {years}")
+    if ptaas_annual_usd is not None:
+        _require_finite("ptaas_annual_usd", ptaas_annual_usd)
+        if ptaas_annual_usd < 0:
+            raise ValueError(f"val_ptaas_annual_usd must be >= 0, got {ptaas_annual_usd}")
+
+    months = years * 12
+    host_mo = hosts * host_monthly_usd
+    rows: list[ValidationCostRow] = [
+        ValidationCostRow(
+            profile="Deterministic OSS (CALDERA / Atomic Red Team)",
+            host_monthly_usd=host_mo,
+            llm_monthly_usd=0.0,
+            ptaas_monthly_usd=0.0,
+            total_monthly_usd=host_mo,
+            total_horizon_usd=host_mo * months,
+            notes="Zero LLM token spend; Firecracker KVM host compute only.",
+        )
+    ]
+    for model in LLM_MODELS:
+        per_campaign = (
+            input_tokens_per_campaign * model.input_per_mtok
+            + output_tokens_per_campaign * model.output_per_mtok
+        ) / 1_000_000.0
+        llm_mo = campaigns_per_month * per_campaign
+        total_mo = host_mo + llm_mo
+        rows.append(
+            ValidationCostRow(
+                profile=f"Agentic OSS runner + {model.name}",
+                host_monthly_usd=host_mo,
+                llm_monthly_usd=llm_mo,
+                ptaas_monthly_usd=0.0,
+                total_monthly_usd=total_mo,
+                total_horizon_usd=total_mo * months,
+                notes=(
+                    f"Uncached rates ({model.input_per_mtok:g} in / "
+                    f"{model.output_per_mtok:g} out $/MTok)."
+                ),
+            )
+        )
+    if ptaas_annual_usd is not None:
+        ptaas_mo = ptaas_annual_usd / 12.0
+        rows.append(
+            ValidationCostRow(
+                profile="Commercial PTaaS external API (user quote)",
+                host_monthly_usd=0.0,
+                llm_monthly_usd=0.0,
+                ptaas_monthly_usd=ptaas_mo,
+                total_monthly_usd=ptaas_mo,
+                total_horizon_usd=ptaas_annual_usd * years,
+                notes="User-supplied annual quote (excl. optional dedicated thin-client host).",
+            )
+        )
+    return rows
 
 
 def _md_table(headers: Sequence[str], rows: Sequence[Sequence[str]], alignments: Sequence[str]) -> str:
@@ -1276,10 +1388,19 @@ def render_llm_markdown(
     days_per_month: float,
     custom_alerts: float | None = None,
     custom_ttl: float = 300.0,
+    camel_calls_per_alert: float = DEFAULT_CAMEL_CALLS_PER_ALERT,
 ) -> str:
     p_miss_100_5m = poisson_cache_miss_prob(100.0, 300.0) * 100.0
     p_miss_100_1h = poisson_cache_miss_prob(100.0, 3_600.0) * 100.0
     hi_out_tokens = 4_000 if output_tokens == 1_000 else output_tokens * 4
+    camel_note = (
+        ""
+        if camel_calls_per_alert == DEFAULT_CAMEL_CALLS_PER_ALERT
+        else (
+            f" CaMeL multiplier: `{camel_calls_per_alert:g}x` calls/alert "
+            "(independent per-prefix cache arrivals)."
+        )
+    )
     parts = [
         "## Tier-B SOC LLM triage monthly costs (Poisson prompt cache)",
         "",
@@ -1287,7 +1408,7 @@ def render_llm_markdown(
             f"Per alert: `{prefix_tokens:,}` cached prefix + `{fresh_tokens:,}` fresh input + "
             f"`{output_tokens:,}` output tokens (`{days_per_month:g}` days/mo). "
             f"At 100 alerts/day, `P(miss)` is `{p_miss_100_5m:.1f}%` on a 5-min TTL "
-            f"and `{p_miss_100_1h:.1f}%` on a 1-hour TTL."
+            f"and `{p_miss_100_1h:.1f}%` on a 1-hour TTL.{camel_note}"
         ),
         "",
     ]
@@ -1304,13 +1425,34 @@ def render_llm_markdown(
         table_rows = []
         for m in LLM_MODELS:
             naive = calculate_llm_monthly_cost(
-                m, custom_alerts, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+                m,
+                custom_alerts,
+                None,
+                prefix_tokens,
+                fresh_tokens,
+                output_tokens,
+                days_per_month,
+                camel_calls_per_alert=camel_calls_per_alert,
             )
             actual = calculate_llm_monthly_cost(
-                m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+                m,
+                custom_alerts,
+                custom_ttl,
+                prefix_tokens,
+                fresh_tokens,
+                output_tokens,
+                days_per_month,
+                camel_calls_per_alert=camel_calls_per_alert,
             )
             hi_out = calculate_llm_monthly_cost(
-                m, custom_alerts, custom_ttl, prefix_tokens, fresh_tokens, hi_out_tokens, days_per_month
+                m,
+                custom_alerts,
+                custom_ttl,
+                prefix_tokens,
+                fresh_tokens,
+                hi_out_tokens,
+                days_per_month,
+                camel_calls_per_alert=camel_calls_per_alert,
             )
             table_rows.append([
                 f"{m.name} ({m.input_per_mtok:g}/{m.cache_read_per_mtok:g}/{m.output_per_mtok:g})",
@@ -1328,6 +1470,7 @@ def render_llm_markdown(
             fresh_tokens,
             output_tokens,
             days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         _f4, _s4, casc4 = calculate_cascade_monthly_cost(
             custom_alerts,
@@ -1339,6 +1482,7 @@ def render_llm_markdown(
             fresh_tokens,
             hi_out_tokens,
             days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         fn = calculate_llm_monthly_cost(
             LLM_MODELS[0],
@@ -1348,6 +1492,7 @@ def render_llm_markdown(
             fresh_tokens,
             output_tokens,
             days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         sn = calculate_llm_monthly_cost(
             LLM_MODELS[3],
@@ -1357,6 +1502,7 @@ def render_llm_markdown(
             fresh_tokens,
             output_tokens,
             days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         table_rows.append([
             "90% Haiku + 10% Sonnet cascade",
@@ -1384,22 +1530,64 @@ def render_llm_markdown(
     table_rows = []
     for m in LLM_MODELS:
         c100_n = calculate_llm_monthly_cost(
-            m, 100.0, None, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            m,
+            100.0,
+            None,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         c100_5 = calculate_llm_monthly_cost(
-            m, 100.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            m,
+            100.0,
+            300.0,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         c100_1h = calculate_llm_monthly_cost(
-            m, 100.0, 3_600.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            m,
+            100.0,
+            3_600.0,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         c2500_5 = calculate_llm_monthly_cost(
-            m, 2_500.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            m,
+            2_500.0,
+            300.0,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         c10k_1k = calculate_llm_monthly_cost(
-            m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, output_tokens, days_per_month
+            m,
+            10_000.0,
+            300.0,
+            prefix_tokens,
+            fresh_tokens,
+            output_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         c10k_4k = calculate_llm_monthly_cost(
-            m, 10_000.0, 300.0, prefix_tokens, fresh_tokens, hi_out_tokens, days_per_month
+            m,
+            10_000.0,
+            300.0,
+            prefix_tokens,
+            fresh_tokens,
+            hi_out_tokens,
+            days_per_month,
+            camel_calls_per_alert=camel_calls_per_alert,
         )
         table_rows.append([
             f"{m.name} ({m.input_per_mtok:g}/{m.cache_read_per_mtok:g}/{m.output_per_mtok:g})",
@@ -1420,6 +1608,7 @@ def render_llm_markdown(
         fresh_tokens,
         output_tokens,
         days_per_month,
+        camel_calls_per_alert=camel_calls_per_alert,
     )
     _, _, casc_2500_1h = calculate_cascade_monthly_cost(
         2_500.0,
@@ -1431,6 +1620,7 @@ def render_llm_markdown(
         fresh_tokens,
         output_tokens,
         days_per_month,
+        camel_calls_per_alert=camel_calls_per_alert,
     )
     table_rows.append([
         "90% Haiku + 10% Sonnet cascade",
@@ -1446,6 +1636,7 @@ def render_llm_markdown(
         and fresh_tokens == 2_000
         and output_tokens == 1_000
         and days_per_month == DEFAULT_DAYS_PER_MONTH
+        and camel_calls_per_alert == DEFAULT_CAMEL_CALLS_PER_ALERT
     ):
         parts.extend(
             [
@@ -1494,6 +1685,52 @@ def render_gpu_markdown(
             fmt_usd(r.power_horizon_usd),
             f"**{fmt_usd(r.total_horizon_usd)}**",
             fmt_usd(r.monthly_amortized_usd),
+        ]
+        for r in rows
+    ]
+    parts.append(_md_table(headers, table_rows, align))
+    return "\n".join(parts)
+
+
+def render_validation_markdown(
+    rows: Sequence[ValidationCostRow],
+    hosts: int,
+    host_monthly_usd: float,
+    campaigns_per_month: float,
+    input_tokens_per_campaign: int,
+    output_tokens_per_campaign: int,
+    years: int,
+) -> str:
+    parts = [
+        f"## Plane 6 autonomous validation cost model ({years}-year horizon, ADR 0004)",
+        "",
+        (
+            f"Assumptions: `{hosts}` Firecracker KVM host(s) at "
+            f"`{fmt_usd(host_monthly_usd, True)}/host/mo` (reference estimate), "
+            f"`{campaigns_per_month:g}` campaigns/mo, `{input_tokens_per_campaign:,}` input + "
+            f"`{output_tokens_per_campaign:,}` output tokens/campaign."
+        ),
+        "",
+    ]
+    headers = [
+        "Validation profile",
+        "Host / mo",
+        "LLM / mo",
+        "PTaaS quote / mo",
+        "Total / mo",
+        f"Total ({years} yr)",
+        "Notes",
+    ]
+    align = [":---", "---:", "---:", "---:", "---:", "---:", ":---"]
+    table_rows = [
+        [
+            r.profile,
+            fmt_usd(r.host_monthly_usd, True),
+            fmt_usd(r.llm_monthly_usd, True),
+            fmt_usd(r.ptaas_monthly_usd, True),
+            f"**{fmt_usd(r.total_monthly_usd, True)}**",
+            f"**{fmt_usd(r.total_horizon_usd)}**",
+            r.notes,
         ]
         for r in rows
     ]
@@ -1649,6 +1886,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Days per month for LLM triage (default: 30).",
     )
     parser.add_argument(
+        "--camel-calls-per-alert",
+        type=float,
+        default=DEFAULT_CAMEL_CALLS_PER_ALERT,
+        help="CaMeL dual-LLM calls/alert multiplier > 0 (default: 1.0; e.g. 2.0).",
+    )
+    parser.add_argument(
         "--gpu", action="store_true", help="Include air-gapped self-hosted GPU TCO table."
     )
     parser.add_argument(
@@ -1659,6 +1902,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pue", type=float, default=DEFAULT_PUE, help="Datacenter PUE >= 1.0 (default: 1.4)."
+    )
+    parser.add_argument(
+        "--validation",
+        action="store_true",
+        help="Include opt-in Plane 6 Firecracker autonomous validation cost model.",
+    )
+    parser.add_argument(
+        "--val-hosts",
+        type=int,
+        default=DEFAULT_VAL_HOSTS,
+        help="Firecracker KVM runner host count (default: 1).",
+    )
+    parser.add_argument(
+        "--val-host-monthly-usd",
+        type=float,
+        default=DEFAULT_VAL_HOST_MONTHLY_USD,
+        help="Monthly cost USD per Firecracker KVM host (default: 350.0).",
+    )
+    parser.add_argument(
+        "--val-campaigns-per-month",
+        type=float,
+        default=DEFAULT_VAL_CAMPAIGNS_PER_MONTH,
+        help="Autonomous validation campaigns per month (default: 4.0).",
+    )
+    parser.add_argument(
+        "--val-input-tokens",
+        type=int,
+        default=DEFAULT_VAL_INPUT_TOKENS,
+        help="Uncached input tokens per agentic validation campaign (default: 1500000).",
+    )
+    parser.add_argument(
+        "--val-output-tokens",
+        type=int,
+        default=DEFAULT_VAL_OUTPUT_TOKENS,
+        help="Output tokens per agentic validation campaign (default: 300000).",
+    )
+    parser.add_argument(
+        "--val-ptaas-annual-usd",
+        type=float,
+        default=None,
+        help="Optional user-supplied annual commercial PTaaS quote USD.",
     )
     parser.add_argument(
         "--all",
@@ -1679,6 +1963,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        _require_finite("camel_calls_per_alert", args.camel_calls_per_alert)
+        if args.camel_calls_per_alert <= 0:
+            raise ValueError(
+                f"camel_calls_per_alert must be > 0, got {args.camel_calls_per_alert}"
+            )
+        explicit_camel = args.camel_calls_per_alert != DEFAULT_CAMEL_CALLS_PER_ALERT
+        explicit_val = args.validation or (args.val_ptaas_annual_usd is not None)
         explicit_ws_srv = args.workstations is not None or args.servers is not None
         explicit_ep = args.endpoints is not None or explicit_ws_srv
         explicit_sub = (
@@ -1687,6 +1978,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.llm
             or args.gpu
             or args.all
+            or explicit_val
+            or explicit_camel
             or (args.alerts_per_day is not None)
         )
         if explicit_ws_srv and args.scale_matrix and not args.all:
@@ -1708,8 +2001,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         show_software = args.all or explicit_ep or (not explicit_sub)
         show_scale = args.all or args.scale_matrix
         show_anfw = args.all or args.scale_matrix or args.anfw
-        show_llm = args.all or args.scale_matrix or args.llm or (args.alerts_per_day is not None)
+        show_llm = (
+            args.all
+            or args.scale_matrix
+            or args.llm
+            or explicit_camel
+            or (args.alerts_per_day is not None)
+        )
         show_gpu = args.all or args.scale_matrix or args.gpu
+        show_validation = explicit_val
 
         payload: dict[str, object] = {}
         md_blocks: list[str] = []
@@ -1884,6 +2184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if show_llm:
+            camel_mult = args.camel_calls_per_alert
             hi_out_tokens = 4_000 if args.output_tokens == 1_000 else args.output_tokens * 4
             llm_entries: list[dict[str, object]] = []
             volumes = (
@@ -1908,6 +2209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 args.output_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                         "ttl_5m_monthly_usd": round_half_up_cents(
@@ -1919,6 +2221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 args.output_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                         "ttl_1h_monthly_usd": round_half_up_cents(
@@ -1930,6 +2233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 args.output_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                         "ttl_custom_monthly_usd": round_half_up_cents(
@@ -1941,6 +2245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 args.output_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                         "ttl_5m_high_out_monthly_usd": round_half_up_cents(
@@ -1952,6 +2257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 hi_out_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                         "ttl_custom_high_out_monthly_usd": round_half_up_cents(
@@ -1963,6 +2269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.fresh_tokens,
                                 hi_out_tokens,
                                 args.days_per_month,
+                                camel_calls_per_alert=camel_mult,
                             )
                         ),
                     })
@@ -1976,6 +2283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             _, _, c1h = calculate_cascade_monthly_cost(
                 2_500.0,
@@ -1987,12 +2295,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             llm_payload: dict[str, object] = {
                 "models": llm_entries,
                 "cascade_90_10_2500_day_5m_usd": round_half_up_cents(c5),
                 "cascade_90_10_2500_day_1h_usd": round_half_up_cents(c1h),
             }
+            if explicit_camel:
+                llm_payload["camel_calls_per_alert"] = camel_mult
             casc_vol = args.alerts_per_day if args.alerts_per_day is not None else 2_500.0
             casc_naive = calculate_llm_monthly_cost(
                 LLM_MODELS[0],
@@ -2002,6 +2313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             ) + calculate_llm_monthly_cost(
                 LLM_MODELS[3],
                 casc_vol * 0.10,
@@ -2010,6 +2322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             _, _, casc_5m = calculate_cascade_monthly_cost(
                 casc_vol,
@@ -2021,6 +2334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             _, _, casc_1h = calculate_cascade_monthly_cost(
                 casc_vol,
@@ -2032,6 +2346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             _, _, casc_custom = calculate_cascade_monthly_cost(
                 casc_vol,
@@ -2043,6 +2358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 args.output_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             hi_ttl = args.ttl_seconds if args.alerts_per_day is not None else 300.0
             _, _, casc_hi = calculate_cascade_monthly_cost(
@@ -2055,6 +2371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.fresh_tokens,
                 hi_out_tokens,
                 args.days_per_month,
+                camel_calls_per_alert=camel_mult,
             )
             if args.alerts_per_day is not None:
                 llm_payload["cascade_90_10_custom"] = {
@@ -2075,6 +2392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.days_per_month,
                     args.alerts_per_day,
                     args.ttl_seconds,
+                    camel_mult,
                 )
             )
             hi_key = (
@@ -2082,6 +2400,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.alerts_per_day is not None
                 else "ttl_5m_high_out_monthly_usd"
             )
+            llm_csv_headers = [
+                "section",
+                "model",
+                "alerts_per_day",
+                "naive_monthly_usd",
+                "ttl_5m_monthly_usd",
+                "ttl_1h_monthly_usd",
+                "custom_ttl_seconds",
+                "ttl_custom_monthly_usd",
+                "high_output_tokens",
+                "high_out_monthly_usd",
+            ]
             llm_csv_rows: list[list[object]] = [
                 [
                     "llm",
@@ -2109,23 +2439,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 hi_out_tokens,
                 f"{round_half_up_cents(casc_hi):.2f}",
             ])
-            csv_blocks.append(
-                _csv_string(
-                    [
-                        "section",
-                        "model",
-                        "alerts_per_day",
-                        "naive_monthly_usd",
-                        "ttl_5m_monthly_usd",
-                        "ttl_1h_monthly_usd",
-                        "custom_ttl_seconds",
-                        "ttl_custom_monthly_usd",
-                        "high_output_tokens",
-                        "high_out_monthly_usd",
-                    ],
-                    llm_csv_rows,
-                )
-            )
+            if explicit_camel:
+                llm_csv_headers.append("camel_calls_per_alert")
+                for row in llm_csv_rows:
+                    row.append(f"{camel_mult:g}")
+            csv_blocks.append(_csv_string(llm_csv_headers, llm_csv_rows))
 
         if show_gpu:
             usd_kw_yr, gpu_rows = calculate_gpu_tco(
@@ -2162,6 +2480,65 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"{r.monthly_amortized_usd:.2f}",
                         ]
                         for r in gpu_rows
+                    ],
+                )
+            )
+
+        if show_validation:
+            val_rows = calculate_validation_tco(
+                args.val_hosts,
+                args.val_host_monthly_usd,
+                args.val_campaigns_per_month,
+                args.val_input_tokens,
+                args.val_output_tokens,
+                args.years,
+                args.val_ptaas_annual_usd,
+            )
+            payload["validation"] = {
+                "years": args.years,
+                "hosts": args.val_hosts,
+                "host_monthly_usd": args.val_host_monthly_usd,
+                "campaigns_per_month": args.val_campaigns_per_month,
+                "input_tokens_per_campaign": args.val_input_tokens,
+                "output_tokens_per_campaign": args.val_output_tokens,
+                "ptaas_annual_usd": args.val_ptaas_annual_usd,
+                "rows": [asdict(r) for r in val_rows],
+            }
+            md_blocks.append(
+                render_validation_markdown(
+                    val_rows,
+                    args.val_hosts,
+                    args.val_host_monthly_usd,
+                    args.val_campaigns_per_month,
+                    args.val_input_tokens,
+                    args.val_output_tokens,
+                    args.years,
+                )
+            )
+            csv_blocks.append(
+                _csv_string(
+                    [
+                        "section",
+                        "profile",
+                        "host_monthly_usd",
+                        "llm_monthly_usd",
+                        "ptaas_monthly_usd",
+                        "total_monthly_usd",
+                        "total_horizon_usd",
+                        "notes",
+                    ],
+                    [
+                        [
+                            "validation",
+                            r.profile,
+                            f"{r.host_monthly_usd:.2f}",
+                            f"{r.llm_monthly_usd:.2f}",
+                            f"{r.ptaas_monthly_usd:.2f}",
+                            f"{r.total_monthly_usd:.2f}",
+                            f"{r.total_horizon_usd:.2f}",
+                            r.notes,
+                        ]
+                        for r in val_rows
                     ],
                 )
             )

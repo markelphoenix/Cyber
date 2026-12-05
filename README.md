@@ -1,6 +1,6 @@
 # AegisMesh v2: future-state security architecture and evaluation suite
 
-**AegisMesh v2** is a modular, plug-and-play future-state security design built on a permissive open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, with `GPLv2` Suricata strictly out-of-process) managed by one control plane. It evaluates the December 2026 IPS, XDR, SASE/SSE, CNAPP, NDR, MDR, and continuous autonomous validation markets and addresses 2026 to 2035 threats including autonomous AI agents (`MCP` and `A2A`), weaponized agentic offensive frameworks (`ARTEX`-class AOFs), indirect prompt injection, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum cryptography transitions.
+**AegisMesh v2** is a modular, plug-and-play future-state security design built on a permissive open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, with `GPLv2` Suricata and optional `LGPL` storage/case adapters strictly out-of-process; archived `AGPL-3.0` `MinIO` removed) managed by one control plane. It evaluates the December 2026 IPS, XDR, SASE/SSE, CNAPP, NDR, MDR, and continuous autonomous validation markets and addresses 2026 to 2035 threats including autonomous AI agents (`MCP` and `A2A`), weaponized agentic offensive frameworks (`ARTEX`-class AOFs), CI/CD supply-chain poisoning, pre-authorized OAuth and MSP backup abuse, indirect prompt injection, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum cryptography transitions.
 
 > **Repository scope:** This repository contains **Track A** (architecture, ADRs, compliance mapping, competitive panel playbook, and the reproducible 3-year TCO calculator). **Track B** (the runnable `poc/` Docker Compose stack) is deferred pending a follow-on go/no-go decision.
 
@@ -8,20 +8,20 @@
 
 ## Pick your reading path
 
-- **Startup or product builder:** Review the 28-entry license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), the autonomous validation adapter boundary in [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
-- **Enterprise security buyer:** Start with the Day-0 to Day-30 onboarding tracks in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), the zero-outage rollout rules in [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), and run the TCO calculator for your seat count.
-- **Executive or interview panel:** Read [docs/panel-playbook.md](docs/panel-playbook.md) for the verified vendor fact-check audit, 2025 to 2026 M&A board, and Q&A battlecards, alongside [docs/compliance-mapping.md](docs/compliance-mapping.md).
+- **Startup or product builder:** Review the 74-entry 1-tool-per-row license policy in [docs/adr/0001-licensing-boundary.md](docs/adr/0001-licensing-boundary.md), the agentic MCP design in [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), autonomous validation in [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), resilience & MinIO-free WORM storage in [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md), CI/CD & AI-SPM in [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md), and the 16-week Phase 1 MVP scope in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md).
+- **Enterprise security buyer:** Start with the Day-0 to Day-30 onboarding tracks in [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), the zero-outage rollout rules in [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), active 2026–2029 compliance mandates (`EU CRA`, `SC-081v3`, `NIST CSF 2.0`) in [docs/compliance-mapping.md](docs/compliance-mapping.md), and run the TCO calculator for your seat count.
+- **Executive or interview panel:** Read [docs/panel-playbook.md](docs/panel-playbook.md) for the verified vendor fact-check audit, 2025 to 2026 M&A board, and Q&A battlecards, alongside [docs/rca-artex-missed-gap.md](docs/rca-artex-missed-gap.md) (how the Turn 1 gap occurred and how `v2.2.0` closed 16 follow-on gaps) and [docs/compliance-mapping.md](docs/compliance-mapping.md).
 
 ## Architecture at a glance
 
 | Plane | Core focus | Primary document |
 | :--- | :--- | :--- |
-| **Plane 1** | Enforcement and sensor edge (OAuth APIs, ICES email, browser DOM plaintext, WESP/ESF/Tetragon, out-of-process Suricata 8, Zeek, base `JA4`) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md) |
-| **Plane 2** | Identity and session mesh (WebAuthn L3 `BE=0`, Chromium DBSC + CDP lockdown, SSF/CAEP + REST revoke adapter, SPIFFE/SPIRE, OpenZiti, WIMSE `draft-asor`) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md) |
-| **Plane 3** | AI and MCP security gateway (`Agentgateway` HTTP MCP, cross-OS `aegis-mcpd` `stdio` broker incl. WSL2, A2A 1.0, Merkle flight recorder, `L0` to `L4` kill switch) | [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md) |
-| **Plane 4** | Open security data mesh (`Vector` to OCSF v1.9.0 to `DuckDB` Parquet ring / `ClickHouse` / S3 `Iceberg`) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md) |
-| **Plane 5** | Bounded autonomous AI SOC and policy CI/CD (`CaMeL` dual-LLM triage, anti-suppression invariant, 24h OCSF replay simulator, progressive autonomy) | [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md) |
-| **Plane 6** | Exposure, validation, supply chain, PQC, and resilience (reachability CTEM, per-run `Firecracker` `ValidationRunner` with blind-mode OCSF scoring, auto-retiring virtual patches, passive CBOM for FIPS 203 to 207, cross-OS WORM recovery) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), [docs/compliance-mapping.md](docs/compliance-mapping.md) |
+| **Plane 1** | Enforcement and sensor edge (OAuth APIs, ICES email, browser DOM plaintext, WESP/ESF/Tetragon + `LOLDrivers` BYOVD, out-of-process Suricata 8, Zeek, base `JA4`, optional `Coraza` WAF, multi-hypervisor & edge syslog) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md) |
+| **Plane 2** | Identity and session mesh (WebAuthn L3 `BE=0`, Chromium DBSC + CDP lockdown, SSF/CAEP + REST revoke & 1-click OAuth purge, SPIFFE/SPIRE, OpenZiti, WIMSE `draft-asor`, GDAP, `BloodHound` CE / `NTLM` removal) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md) |
+| **Plane 3** | AI and MCP security gateway (`Agentgateway` HTTP MCP, cross-OS `aegis-mcpd` `stdio` broker incl. WSL2, A2A 1.0, Merkle flight recorder, `L0` to `L4` kill switch, MCP CVE floors) | [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md) |
+| **Plane 4** | Open security data mesh (`Vector` disk WAL + VRL PII tokenizer, `NTS/NTP <= 100 ms`, OCSF v1.9.0, `DuckDB` Parquet ring / per-tenant `ClickHouse` / `Iceberg` on S3 Object Lock, `RustFS >= 1.0.7`, `Ceph RGW`, or `VersityGW`) | [docs/architecture/aegismesh-v2.md](docs/architecture/aegismesh-v2.md), [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md) |
+| **Plane 5** | Bounded autonomous AI SOC, durable SOAR & policy CI/CD (`CaMeL` dual-LLM triage, anti-suppression invariant, `Temporal` SOAR + Jira/ServiceNow/out-of-proc `DFIR-IRIS`, 24h OCSF replay simulator, progressive autonomy) | [docs/adr/0002-progressive-autonomy.md](docs/adr/0002-progressive-autonomy.md), [docs/adr/0003-mcp-and-camel-security.md](docs/adr/0003-mcp-and-camel-security.md), [docs/adr/0005-control-plane-resilience-and-self-security.md](docs/adr/0005-control-plane-resilience-and-self-security.md) |
+| **Plane 6** | Exposure, validation, supply chain, AI-SPM, PQC & resilience (reachability CTEM, per-run `Firecracker` `ValidationRunner` + isolated blind-mode scorer, CI eBPF runtime, `ModelScan`/`Garak`/`microsoft/PyRIT`/`Promptfoo`, `cert-manager` CLM, CBOM `FIPS 203–207`, WORM recovery) | [docs/adr/0004-continuous-autonomous-validation.md](docs/adr/0004-continuous-autonomous-validation.md), [docs/adr/0006-cicd-supply-chain-and-ai-spm.md](docs/adr/0006-cicd-supply-chain-and-ai-spm.md), [docs/compliance-mapping.md](docs/compliance-mapping.md) |
 
 ## Repository layout
 
@@ -36,17 +36,20 @@ docs/
     0002-progressive-autonomy.md
     0003-mcp-and-camel-security.md
     0004-continuous-autonomous-validation.md
+    0005-control-plane-resilience-and-self-security.md
+    0006-cicd-supply-chain-and-ai-spm.md
   architecture/
     aegismesh-v2.md
   compliance-mapping.md
   panel-playbook.md
+  rca-artex-missed-gap.md
 tests/
   test_tco_calculator.py
 tools/
   tco_calculator.py
 ```
 
-Total tracked deliverables: 11 files.
+Total tracked deliverables: 14 files.
 
 ## Quickstart: TCO calculator and tests
 
@@ -75,4 +78,6 @@ Model a custom fleet with a 35% commercial EA discount and export JSON or CSV:
 ```powershell
 python tools/tco_calculator.py --endpoints 2500 --ws-ratio 0.75 --discount 35 --format csv
 python tools/tco_calculator.py --all --alerts-per-day 2500 --ttl-seconds 3600 --format json
+python tools/tco_calculator.py --llm --camel-calls-per-alert 2 --format markdown
+python tools/tco_calculator.py --validation --val-ptaas-annual-usd 45000 --format markdown
 ```

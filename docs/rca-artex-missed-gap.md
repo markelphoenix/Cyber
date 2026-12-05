@@ -1,0 +1,100 @@
+# Root-cause analysis: missed autonomous validation (`ARTEX`) and systematic gap sweep
+
+- **Version:** 2.2 (December 2026; closes gaps identified against `v2.0.0-track-a-baseline` and `v2.1.1-track-a-artex-validation`)
+- **Mode:** Explanation and Reference (Post-mortem and Architecture Governance)
+- **Baseline tags reviewed:** `v2.0.0-track-a-baseline`, `v2.1.0-track-a-artex-validation`, `v2.1.1-track-a-artex-validation`
+- **Target release tag:** `v2.2.0-track-a-hardened-architecture`
+- **Related documents:** [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0004](adr/0004-continuous-autonomous-validation.md), [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [compliance-mapping.md](compliance-mapping.md), [panel-playbook.md](panel-playbook.md)
+
+## Executive summary
+
+Baseline Track A (`v2.0.0-track-a-baseline`) delivered a rigorous defensive IPS, XDR, data-mesh, and agentic MCP architecture, yet missed **continuous autonomous validation** and **weaponized Agentic Offensive Frameworks (`ARTEX`-class AOFs)** until an external prompt surfaced them in Turn 3 (addressed in `v2.1.0` and `v2.1.1`).
+
+A quantitative audit of all **190** Turn 1 `search_web` queries revealed that the miss was structural rather than accidental: the planning phase anchored tightly on defensive IPS+XDR comparison, relied on annual threat reports lagging 6 to 11 months behind live advisories, spent **61.6%** (`117/190`) of its research budget verifying claims already inside the draft frame rather than running out-of-frame completeness probes, and compressed multiple open-source projects onto shared licensing table rows.
+
+Applying a five-gate corrective sweep across the entire architecture uncovered **16 additional gaps** (`G-01` through `G-16`: 7 `P0`, 6 `P1`, 3 `P2`) plus **5 internal `v2.1.1` defects** — including a critical `P0` licensing/maintenance flaw (`minio/minio` is `AGPL-3.0` and `archived: true` since April 2026) and an architectural isolation edge error in the `aegismesh-v2.md` Mermaid diagram. All meaningful items are closed in `v2.2.0-track-a-hardened-architecture` while preserving a lean **Core vs. Adapter vs. Non-Goal** boundary.
+
+## Quantitative Turn 1 query audit
+
+Every `search_web` query issued during Turn 1 planning and architecture review was classified by agent phase and domain coverage:
+
+| Turn 1 agent / stage | Total queries | Share of budget | Primary activity | Out-of-frame completeness probes |
+| :--- | ---: | ---: | :--- | ---: |
+| `MAIN` | `11` | `5.8%` | Round 2 scoping & targeted defensive fact-checks | `0` |
+| `R1_W0` | `29` | `15.3%` | Initial IPS/XDR/MCP market discovery | Low (defensive frame only) |
+| `R1_IMP` | `54` | `28.4%` | Verification of pricing, licenses, hardware claims | `0` |
+| `R2_W0` | `44` | `23.2%` | Deepening approved Round 2 defensive topics | Low (scoped by `MAIN`) |
+| `R2_IMP` | `52` | `27.4%` | Verification of Round 2 citations & math | `0` |
+| **Total** | **`190`** | **`100.0%`** | **`117/190` (`61.6%`) verification-heavy** | **Systematic blind spots** |
+
+### Domain hit distribution prior to Turn 3
+
+| Domain / reference category | Turn 1 query hits | Observed effect on `v2.0.0-track-a-baseline` |
+| :--- | ---: | :--- |
+| Offensive validation (`BAS` / `CART` / `PTaaS` / `ARTEX` / AOFs) | **`0`** | Entire autonomous validation layer omitted until Turn 3. |
+| Gartner CTEM 5-stage lifecycle (specifically Stage 4: Validation) | **`0`** | Plane 6 implemented reachability/mobilization but dropped Stage 4. |
+| `NIST CSF 2.0`, `EU CRA`, `CIRCIA`, `CMMC 2.0`, `CA/B SC-081` | **`0`** | Active 2026–2029 mandates and 47-day TLS cert rules omitted. |
+| H2 2026 live advisories (`CISA`, `FBI`, `CERT-EU`) | **`0`** | Missed `ARTEX` takedown, `GHSA-9fqx-7xv3-gj58`, Oct 2026 MSP wave, Nov 2026 OT cold-chain alert. |
+| `WAAP`/WAF, `EASM`, mobile/MDM posture, IR case management | **`0`** | Adjacent control and non-goal boundaries left unspecified *(adjacent queries: `3` Velociraptor DFIR, `1` Torq SOAR, `1` Arkime PCAP)*. |
+
+## Six root causes (`RC-1` to `RC-6`)
+
+1. **`RC-1` — Defensive IPS+XDR baseline anchoring and Round 2 scoping narrowing.** Turn 1 framed the problem around auditing and modernizing a legacy IPS+XDR vendor write-up. When `MAIN` narrowed Round 2 scoping to sharpen that defensive core, adjacent offensive validation, CI/CD runtime, case management, and control-plane self-security domains fell outside the charter.
+2. **`RC-2` — Dropped Gartner CTEM Stage 4 (Validation) and precision-only replay.** The architecture borrowed "CTEM" terminology for Plane 6 reachability and virtual patching but stopped short of Stage 4 (Validation). Plane 5's 24-hour OCSF replay simulator measured **precision** (false-positive rate against benign traffic) with no paired **recall** proof (confirming active exploit chains trigger alerts and blocks).
+3. **`RC-3` — Annual-report lag (6 to 11 month blind spot).** Threat modeling leaned on annual flagship reports (2026 Verizon DBIR, CrowdStrike GTR, IBM CoDB, Dragos ICS) whose telemetry cutoff predated the **March 2026 supply-chain wave** (`Trivy` `CVE-2026-33634`, `litellm` PyPI `1.82.7`/`1.82.8`, `Axios` npm `1.14.1`/`0.30.4`) and **H2 2026 `ARTEX` / `Storm-0940` ConnectWise incidents**.
+4. **`RC-4` — Asymmetric autonomous-AI threat modeling.** The design built defensive deception (honeypot MCP servers and `Firecracker` cognitive tarpits) against theoretical autonomous attacker agents without querying live H2 2026 agentic offensive tooling (`ARTEX`, `ScopeWeaver`, `PentAGI`, `Strix`, `Cairn`, `HexStrike AI`).
+5. **`RC-5` — Verification-heavy review lacking out-of-frame completeness probes.** `117/190` (`61.6%`) of Turn 1 queries — including all `52` `R2_IMP` queries and all `11` `MAIN` queries — validated statements already inside the document. Turn 2 then faithfully implemented the frozen plan without questioning what was absent. High factual precision created false confidence in architectural completeness.
+6. **`RC-6` — Lossy synthesis and multi-tool table-row compression.** During Round 1 verification, `R1_IMP` actually retrieved `LiteLLM`'s commercial enterprise carve-out (`litellm/enterprise/LICENSE.md`). When the synthesis step bundled `Sublime Rules, OpenCanary, and LiteLLM` onto a single row in `ADR 0001`, that carve-out was dropped. Similar multi-tool bundling obscured `ClickHouse` / `Iceberg` / `DuckDB`, `OpenCTI` / `FleetDM`, `OpenZiti` / `SPIRE` / `Agentgateway`, and `ARTEX` / `ScopeWeaver` nuances.
+
+## Five-gate preventive architecture-review checklist
+
+Apply these five mandatory gates before freezing any future architecture release or Phase milestone:
+
+```mermaid
+flowchart LR
+    DRAFT["Candidate architecture draft"] --> G1["Gate 1: Reference-model completeness"]
+    G1 --> G2["Gate 2: Rolling 6-9 mo live advisory sweep"]
+    G2 --> G3["Gate 3: Dual-use symmetry check"]
+    G3 --> G4["Gate 4: Precision + recall pairing"]
+    G4 --> G5["Gate 5: 1-tool-per-row license + >=20% out-of-frame budget"]
+    G5 --> PASS["Approved baseline tag"]
+```
+
+| Gate | Requirement | Pass criterion | Root cause neutralized |
+| :--- | :--- | :--- | :--- |
+| **Gate 1: Reference-model completeness** | Map every plane against `NIST CSF 2.0` (`GV`/`ID`/`PR`/`DE`/`RS`/`RC`), all 5 Gartner `CTEM` stages, `MITRE ATT&CK` / `ATLAS`, and current `OWASP` Top 10 lists (`Agentic`, `NHI`, `MCP`). | Every domain is explicitly classified as **Core**, **Adapter**, or **Non-Goal** (zero silent omissions). | `RC-1`, `RC-2` |
+| **Gate 2: Rolling 6–9 mo live advisory sweep** | Query primary incident feeds (`CISA`, `FBI`, `CERT-EU`, `GHSA`, `ENISA`, vendor threat intel) covering the preceding 6 to 9 months, independent of annual reports. | Documented query log covers critical CVEs, supply-chain compromises, and regulatory effective dates since the latest annual-report cutoff. | `RC-3` |
+| **Gate 3: Dual-use symmetry check** | Whenever a control defends against a threat class (for example autonomous attacker agents), query both live offensive tooling *and* defensive counterparts. | Both attacker TTPs/tools and defender validation harnesses are checked with canonical repo provenance. | `RC-4` |
+| **Gate 4: Precision + recall pairing** | Pair every offline low-FP replay check with an active or empirical efficacy proof. | Controls define both `est_fp_rate` (precision) and blind-mode `detected`/`blocked` proof (recall), except hard-locked passive OT (digital twin only). | `RC-2` |
+| **Gate 5: 1-tool-per-row license & review budget** | Give every upstream tool its own dedicated row in [ADR 0001](adr/0001-licensing-boundary.md) (including subdirectory/EE carve-outs and archive flags), and reserve `>= 20%` of review queries for **out-of-frame** gap probes. | Zero multi-tool bundled rows; `isArchived == false` checked via upstream API; reviewer prompt explicitly attacks missing categories. | `RC-5`, `RC-6` |
+
+## Systematic gap register (`G-01` to `G-16`) and internal `v2.1.1` fixes
+
+To avoid turning AegisMesh v2 into a bloated 25-tool monolith, each verified finding is assigned both a priority (`P0`/`P1`/`P2`) and an architectural placement (**Core**, **Adapter**, or **Non-Goal**):
+
+| ID | Priority | Classification | Gap summary | Primary closure in `v2.2.0` |
+| :--- | :--- | :--- | :--- | :--- |
+| **`G-14`** | **P0** | Core replacement | `minio/minio` is `AGPL-3.0` **and** `archived: true` (`pushed_at: 2026-04-24`, Docker builds halted Oct 2025, successor `AIStor`). | Removed from Plane 4 core; moved to excluded list in [ADR 0001](adr/0001-licensing-boundary.md); replaced with AWS S3 Object Lock, `RustFS >= 1.0.7`, `Ceph RGW`, or `VersityGW` in [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md). |
+| **`G-01`** | **P0** | Core hardening | Control-plane self-security, per-tenant `ClickHouse`/Iceberg isolation, BYOK/HYOK KMS, `go-tuf` anti-rollback updates, BYOVD EDR-killer defense (`HVCI`+`WDAC`+`LOLDrivers`), heartbeat-loss alerting, break-glass runbook. | [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [compliance-mapping.md](compliance-mapping.md). |
+| **`G-02`** | **P0** | Core + CI adapter | CI/CD runtime security & `OWASP NHI Top 10 (NHI1–NHI10)`; Mar 2026 supply-chain wave (`TeamPCP` `Trivy` `CVE-2026-33634` -> `litellm` PyPI `1.82.7`/`1.82.8` + `Shai-Hulud` vs. DPRK `UNC1069` `Axios` npm `1.14.1`/`0.30.4`); `LiteLLM` `CVE-2026-30623` (`>= v1.84.0`). | [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0001](adr/0001-licensing-boundary.md), [panel-playbook.md](panel-playbook.md). |
+| **`G-13`** | **P0** | Core telemetry & policy | Authorized MSP / RMM & multi-tenant vendor backup app blast radius (Oct 2026 `Storm-0940` + `ARTEX` against `ConnectWise Cloud Backup`, `>2,250` M365 tenants, `< 3h` privileged access). | [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [aegismesh-v2.md](architecture/aegismesh-v2.md), [panel-playbook.md](panel-playbook.md). |
+| **`G-03`** | **P0** | Governance + Adapter | Active 2026–2029 mandates (`EU CRA`, `EU AI Act Digital Omnibus`, `CA/B SC-081v3`, `CIRCIA`, `CMMC 2.0`, `SEC 8-K 1.05`, `HIPAA`, `UK CSR Bill`, `NIST CSF 2.0`) + automated CLM (`cert-manager`). | [compliance-mapping.md](compliance-mapping.md), [ADR 0001](adr/0001-licensing-boundary.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md). |
+| **`G-04`** | **P0** | Core resilience | Data-plane resilience (`Vector` disk WAL, priority shedding, DLQ, Iceberg compaction, AZ-local aggregators, HA/RPO/RTO) + authenticated **NTS/NTP (`<= 100 ms` skew)** backing `ISO 27001:2022 A.8.17`. | [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [compliance-mapping.md](compliance-mapping.md). |
+| **`G-05`** | **P0** | Core + Adapter | IR case management & durable SOAR (`Temporal` `MIT` + optional out-of-proc `DFIR-IRIS` `LGPL-3.0` or Jira/ServiceNow; exclude `Tracecat`, `Shuffle` backend, `MISP`, `TheHive 5+`). | [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-06`** | **P1** | Core identity policy | Pre-authorized SaaS OAuth abuse (`Salesloft Drift` `UNC6395`, `Gainsight`, `UNC6040`, Entra device-code phishing) and 1-click connected-app token purge. | [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [panel-playbook.md](panel-playbook.md). |
+| **`G-07`** | **P1** | Adapter + telemetry | Legacy identity (`AD` Tier-0, Microsoft 3-phase `NTLM` removal, Event IDs `4020–4033`, `IAKerb` + Local KDC, `BloodHound` CE, SCIM/IGA offboarding). | [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-08`** | **P1** | Optional Adapter | Application/API edge (`Coraza` WAF) & scoped `EASM` (`Nuclei` inside `Firecracker`). | [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-09`** | **P1** | Optional Adapter | Customer AI-SPM (`ModelScan`, `Garak`, `microsoft/PyRIT`, `Promptfoo`, RAG ACLs, LLM-jacking spend alerts, `MITRE ATLAS`, `OWASP MCP Top 10`, verified MCP CVEs). | [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-10`** | **P1** | Edge / Adapter | Unagentable edge appliances (`Salt Typhoon` `AA25-239A`), non-ESXi hypervisors (`Proxmox`, `Hyper-V`, `KVM`, `Nutanix`), BMC/Redfish OOB VLAN, Nov 2026 cold-chain OT advisory, K8s admission (`Kyverno`, `Syft`, `Grype`). | [aegismesh-v2.md](architecture/aegismesh-v2.md), [ADR 0006](adr/0006-cicd-supply-chain-and-ai-spm.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-15`** | **P1** | Core privacy | Data sovereignty, `Vector` VRL PII/secret tokenization *before* outbound cloud `Q-LLM` calls, regional residency, contractual ZDR + no-training, sovereign local `vLLM`. | [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [compliance-mapping.md](compliance-mapping.md). |
+| **`G-16`** | **P2** | Core contract | Thin versioned adapter contract (`register`/`health`/`schema`/`revoke`), `OCSF v1.9.0 -> v2.x` evolution, brownfield SIEM dual-ship cutover, AD/Entra recovery (`Kopia`/`Restic`), `CAA`/RPKI checks. | [ADR 0005](adr/0005-control-plane-resilience-and-self-security.md), [ADR 0001](adr/0001-licensing-boundary.md). |
+| **`G-11`** | **P2** | Explicit Non-Goal | Mobile/BYOD (consume Intune/Jamf/Kandji MDM posture via API), native/USB endpoint DLP, passive DNS email-auth checks (`DMARC`/`SPF`/`DKIM`/`MTA-STS`). | [aegismesh-v2.md](architecture/aegismesh-v2.md). |
+| **`G-12`** | **P2** | Tooling extension | Additive TCO CLI flags: `--validation` (`Firecracker` host compute + campaign LLM tokens + optional user-supplied commercial PTaaS quote) and `--camel-calls-per-alert`. | [tco_calculator.py](../tools/tco_calculator.py), [test_tco_calculator.py](../tests/test_tco_calculator.py), [ADR 0004](adr/0004-continuous-autonomous-validation.md). |
+
+### Internal `v2.1.1` defects fixed in `v2.2.0`
+
+1. **Plane 6 `CAV` Mermaid isolation edge (`aegismesh-v2.md`):** Previously drew `CAV -->|"Segregated post-hoc log"| VEC`, routing runner logs into the shared `VEC -> HOT -> TA/TB` pipeline visible to Plane 5 triage. Fixed to route directly to an isolated Plane 6 `Blind-mode scorer` node that joins `HOT` telemetry post-hoc.
+2. **Stale `"four blind spots"` count (`aegismesh-v2.md`):** Updated to six enumerated blind spots matching the expanded `v2.2` scope.
+3. **`Wazuh` 5.0 RC version (`ADR 0001`, `panel-playbook.md`):** Updated from `v5.0.0-rc2` (Oct 30, 2026) to **`v5.0.0-rc3` (`December 4, 2026`)**.
+4. **Cloud metadata & NAT64 egress deny list (`ADR 0004`):** Added Azure WireServer (`168.63.129.16`), OCI IMDS (`192.0.0.192`), and IPv6 NAT64 (`64:ff9b::/96`).
+5. **Defensive detection feed & sibling AOF licensing (`ADR 0004`, `ADR 0001`):** Added `ThreatDefence/agentic-attack-detections` (`MIT`) to `ADR 0004` Sec. 6 and audited sibling AOF rows in `ADR 0001` (`oritera/Cairn` `AGPL-3.0`, `0x4m4/hexstrike-ai` `MIT` wrapping 150+ mixed-license tools, `Ed1s0nZ/CyberStrikeAI` pulled / HTTP 404).

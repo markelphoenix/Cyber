@@ -1,21 +1,23 @@
 # AegisMesh v2 architecture specification
 
-- **Version:** 2.1 (December 2026; adds ADR 0004 continuous autonomous validation)
+- **Version:** 2.2 (December 2026; adds ADR 0005 resilience/self-security, ADR 0006 CI/CD & AI-SPM, removes archived MinIO, and closes post-ARTEX RCA gaps)
 - **Mode:** Reference and Explanation
-- **Related ADRs:** [ADR 0001: Licensing boundary](../adr/0001-licensing-boundary.md), [ADR 0002: Progressive autonomy](../adr/0002-progressive-autonomy.md), [ADR 0003: MCP and CaMeL security](../adr/0003-mcp-and-camel-security.md), [ADR 0004: Continuous autonomous validation](../adr/0004-continuous-autonomous-validation.md)
+- **Related ADRs:** [ADR 0001: Licensing boundary](../adr/0001-licensing-boundary.md), [ADR 0002: Progressive autonomy](../adr/0002-progressive-autonomy.md), [ADR 0003: MCP and CaMeL security](../adr/0003-mcp-and-camel-security.md), [ADR 0004: Continuous autonomous validation](../adr/0004-continuous-autonomous-validation.md), [ADR 0005: Control-plane resilience & self-security](../adr/0005-control-plane-resilience-and-self-security.md), [ADR 0006: CI/CD supply chain & AI-SPM](../adr/0006-cicd-supply-chain-and-ai-spm.md), [RCA: ARTEX missed gap](../rca-artex-missed-gap.md)
 
 > **Scope and caveats:** AegisMesh v2 separates its permissive open-core architecture from legal advice and vendor pricing quotes. Verify licensing boundaries with counsel before commercial redistribution (see [ADR 0001](../adr/0001-licensing-boundary.md)). Commercial prices referenced in [tco_calculator.py](../../tools/tco_calculator.py) reflect late-2026 published list rates before negotiated enterprise agreement discounts (typically 25% to 55%). Candidate anti-deepfake and IP-KVM checks intersect workplace privacy law (see [compliance-mapping.md](../compliance-mapping.md)).
 
 ## Purpose and design goals
 
-AegisMesh v2 replaces fragmented 25-tool security stacks with a minimal, license-clean open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, plus `GPLv2` Suricata strictly out-of-process) managed by one control plane. The design delivers first actionable value in under 15 minutes with zero Day-0 inline outage risk, eliminates SIEM ingestion taxes via customer-owned lakehouse storage, and defends against 2026 to 2035 threat patterns (autonomous AI agents, weaponized agentic offensive frameworks, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum "harvest now, decrypt later").
+AegisMesh v2 replaces fragmented 25-tool security stacks with a minimal, license-clean open core (`Apache-2.0`, `BSD`, `MIT`, and `MPL-2.0`, plus `GPLv2` Suricata and optional `LGPL` storage/case adapters strictly out-of-process) managed by one control plane. The design delivers first actionable value in under 15 minutes with zero Day-0 inline outage risk, eliminates SIEM ingestion taxes via customer-owned lakehouse storage, and defends against 2026 to 2035 threat patterns (autonomous AI agents, weaponized agentic offensive frameworks, CI/CD package poisoning, pre-authorized OAuth and MSP backup abuse, worm-speed zero-day discovery, synthetic identity fraud, encrypted malware-free lateral movement, OT disruption, and post-quantum "harvest now, decrypt later").
 
-It specifically closes four blind spots common in legacy IPS and XDR deployments:
+It specifically closes **six** blind spots common in legacy IPS and XDR deployments:
 
 1. Non-browser TLS traffic on Windows and macOS endpoints.
 2. Local `stdio` MCP servers spawned directly by developer tools and IDEs.
-3. API-level email, collaboration, and SaaS OAuth data movement.
-4. Software supply chain provenance and ESXi hypervisor visibility.
+3. API-level email, collaboration, pre-authorized SaaS OAuth abuse, and multi-tenant MSP/backup app blast radius.
+4. CI/CD runtime supply-chain compromise, package poisoning, and non-human identities (`OWASP NHI Top 10`).
+5. Unagentable edge appliances, multi-hypervisor fleets (ESXi, Proxmox, Hyper-V, KVM, Nutanix), BMC/Redfish interfaces, and OT/cold-chain estates.
+6. Empirical control-recall validation (`ARTEX`-class AOFs) and customer AI-SPM.
 
 ### Audience entry points
 
@@ -28,24 +30,26 @@ It specifically closes four blind spots common in legacy IPS and XDR deployments
 ```mermaid
 flowchart TB
     subgraph P6["Plane 6: Exposure, validation, supply chain, PQC, and resilience"]
-        CTEM["Reachability CTEM and SBOM/VEX"]
+        CTEM["Reachability CTEM, SBOM/VEX, AI-SPM"]
         CAV["Continuous autonomous validation (Firecracker)"]
+        SCORE["Isolated blind-mode scorer (Plane 6)"]
         VP["Auto-retiring virtual patch loop"]
-        CBOM["Passive CBOM (FIPS 203 to 207)"]
-        WORM["Cross-OS recovery (Win VSS, ZFS, APFS, S3 WORM)"]
+        CBOM["Passive CBOM (FIPS 203-207) and cert-manager CLM"]
+        WORM["Cross-OS recovery (VSS, ZFS, APFS, Kopia/Restic, WORM)"]
     end
 
-    subgraph P5["Plane 5: Bounded autonomous AI SOC and policy CI/CD"]
+    subgraph P5["Plane 5: Bounded autonomous AI SOC, SOAR, and policy CI/CD"]
         TA["Tier A: Sub-second deterministic (<30s)"]
         TB["Tier B: CaMeL dual-LLM triage (Q-LLM and P-LLM)"]
         TC["Tier C: Quorum approved destructive actions"]
+        SOAR["Temporal durable SOAR + Case Mgmt adapter"]
         REP["24h OCSF replay simulator and canary ring"]
     end
 
-    subgraph P4["Plane 4: Open security data mesh (OCSF v1.9.0)"]
-        VEC["Vector edge shipper (MPL-2.0)"]
-        HOT["Hot tier: ClickHouse or DuckDB Parquet ring"]
-        COLD["Cold tier: Apache Iceberg on S3 or MinIO"]
+    subgraph P4["Plane 4: Open security data mesh (OCSF v1.9.0, NTS <=100ms)"]
+        VEC["Vector edge shipper + disk WAL + VRL tokenizer (MPL-2.0)"]
+        HOT["Hot tier: Per-tenant ClickHouse or DuckDB ring"]
+        COLD["Cold tier: Apache Iceberg on S3 / RustFS / Ceph RGW / VersityGW"]
         RULES["Portable rules: Sigma, YARA, ET, STIX/TAXII"]
     end
 
@@ -77,8 +81,9 @@ flowchart TB
     RULES --> P5
     HOT --> REP
     HOT --> TA
-    HOT --> TB
+    HOT -->|"VRL-tokenized egress"| TB
     TB --> TC
+    TC --> SOAR
     VP --> REP
     REP --> P1
     REP --> P3
@@ -87,20 +92,21 @@ flowchart TB
     TA --> P3
     NET --> CBOM
     CTEM --> VP
-    CAV --> VP
-    CAV -->|"Segregated post-hoc log"| VEC
+    CAV -->|"Signed action log (isolated)"| SCORE
+    HOT -.->|"Post-hoc OCSF join"| SCORE
+    SCORE --> VP
 ```
 
 ### Plane summary
 
 | Plane | Primary components | Core license set | Main responsibility |
 | :--- | :--- | :--- | :--- |
-| **Plane 1: Enforcement and sensor edge** | Day-0 OAuth API connectors, Protective DNS, browser extension, WESP/ESF/Tetragon host sensors, out-of-process Suricata 8, Zeek (`ICSNPP`), base `JA4`, ESXi syslog | Apache-2.0, BSD-3, GPLv2 (isolated process) | Collects identity, SaaS, DOM plaintext, host, container, hypervisor, and wire telemetry; enforces approved blocks. |
-| **Plane 2: Identity and session mesh** | WebAuthn Level 3 (`BE=0`), Chromium DBSC + CDP lockdown, OpenID SSF/CAEP + REST revocation adapter, SPIFFE/SPIRE, OpenZiti, WIMSE `draft-asor` | Apache-2.0, open web/IETF standards | Verifies human identity against deepfakes, binds browser sessions, revokes compromised tokens, and attenuates workload privileges. |
-| **Plane 3: AI and MCP security gateway** | `Agentgateway` (HTTP MCP), `aegis-mcpd` (`stdio` MCP), A2A 1.0 card verifier, Merkle flight recorder, `L0` to `L4` kill switch | Apache-2.0 | Controls remote and local AI agent tool calls, pins tool schemas, isolates child processes, and halts rogue agents. |
-| **Plane 4: Open security data mesh** | `Vector`, OCSF v1.9.0 transforms, `DuckDB` ZSTD Parquet ring (SMB), `ClickHouse` hybrid store (enterprise), `Apache Iceberg` on customer S3/MinIO, Sigma/YARA/ET/STIX rules | MPL-2.0, Apache-2.0, MIT | Eliminates vendor SIEM lock-in and ingestion taxes; keeps replayable, portable telemetry inside customer storage. |
-| **Plane 5: Bounded autonomous AI SOC and policy CI/CD** | Tier-A deterministic responders, Tier-B `CaMeL` dual-LLM triage (`Q-LLM` / `P-LLM`), Tier-C quorum workflows, 24-hour OCSF replay simulator, canary rings | Apache-2.0 (plus optional API/local vLLM) | Tests detections before rollout, triages alerts without prompt-injection suppression, and contains high-confidence threats in under 30 seconds. |
-| **Plane 6: Exposure, validation, supply chain, PQC, and resilience** | Reachability CTEM, engine-agnostic `ValidationRunner` adapters in per-run `Firecracker` microVMs, SBOM/VEX, Sigstore/SLSA gates, auto-retiring virtual patch loop, passive CBOM (`FIPS 203` to `207`), WORM recovery drills | Apache-2.0, MIT, open formats | Links live vulnerability reachability to temporary patches, proves detection and block efficacy in blind mode, tracks post-quantum TLS readiness, and verifies cross-OS clean-room restores. |
+| **Plane 1: Enforcement and sensor edge** | Day-0 OAuth API connectors, Protective DNS, browser extension, WESP/ESF/Tetragon host sensors + `HVCI`/`WDAC`/`LOLDrivers`, out-of-process Suricata 8, Zeek (`ICSNPP`), base `JA4`, optional `Coraza` WAF, multi-hypervisor & edge syslog | Apache-2.0, BSD-3, GPLv2 (isolated process) | Collects identity, SaaS, DOM plaintext, host, container, hypervisor, edge-appliance, and wire telemetry; enforces approved blocks and BYOVD defenses. |
+| **Plane 2: Identity and session mesh** | WebAuthn Level 3 (`BE=0`), Chromium DBSC + CDP lockdown, OpenID SSF/CAEP + REST revocation adapter, SPIFFE/SPIRE, OpenZiti, WIMSE `draft-asor`, GDAP / device-code deny, optional `BloodHound` CE | Apache-2.0, open web/IETF standards | Verifies human identity against deepfakes, binds browser sessions, revokes compromised tokens & OAuth apps, enforces NHI controls, and maps AD Tier-0 / `NTLM` removal. |
+| **Plane 3: AI and MCP security gateway** | `Agentgateway` (HTTP MCP), `aegis-mcpd` (`stdio` MCP), A2A 1.0 card verifier, Merkle flight recorder, `L0` to `L4` kill switch, LLM-jacking quotas | Apache-2.0 | Controls remote and local AI agent tool calls, pins tool schemas, isolates child processes, enforces MCP CVE floors, and halts rogue agents. |
+| **Plane 4: Open security data mesh** | `Vector` (disk WAL, priority shedding, DLQ, VRL PII tokenizer), `NTS/NTP` (`<= 100 ms`), OCSF v1.9.0 transforms, `DuckDB` Parquet ring (SMB), per-tenant `ClickHouse` (enterprise), `Apache Iceberg` on AWS S3 Object Lock / `RustFS >= 1.0.7` / `Ceph RGW` / `VersityGW` *(no MinIO)*, `go-tuf` updates | MPL-2.0, Apache-2.0, MIT, LGPL (out-of-proc `Ceph RGW`) | Eliminates vendor SIEM lock-in and ingestion taxes; keeps replayable, tamper-evident, region-pinned telemetry inside customer storage. |
+| **Plane 5: Bounded autonomous AI SOC and policy CI/CD** | Tier-A deterministic responders, Tier-B `CaMeL` dual-LLM triage (`Q-LLM` / `P-LLM`), Tier-C quorum workflows, `Temporal` durable SOAR, Jira/ServiceNow/out-of-proc `DFIR-IRIS`, 24-hour OCSF replay simulator, canary rings | Apache-2.0, MIT, LGPL-3.0 (out-of-proc `DFIR-IRIS`) | Tests detections before rollout, triages tokenized alerts without prompt-injection suppression, runs durable SOAR playbooks, and contains threats in `< 30 s`. |
+| **Plane 6: Exposure, validation, supply chain, PQC, and resilience** | Reachability CTEM, `ValidationRunner` adapters & scoped `Nuclei` EASM in per-run `Firecracker` microVMs, isolated blind-mode scorer, CI eBPF (`Tetragon`/`Harden-Runner`), `Syft`/`Grype`/`Kyverno`, AI-SPM (`ModelScan`/`Garak`/`microsoft/PyRIT`/`Promptfoo`), `cert-manager` CLM, CBOM (`FIPS 203–207`), `Kopia`/`Restic` WORM drills | Apache-2.0, MIT, BSD-2, open formats | Links live reachability to temporary patches, proves detection/block recall in blind mode, secures CI/CD & customer AI pipelines, automates `SC-081v3` TLS renewal, and verifies clean-room restores. |
 
 ## Closing visibility and standards blind spots
 
@@ -138,10 +144,26 @@ OpenID Shared Signals Framework (`SSF`) and Continuous Access Evaluation Protoco
 ### Enterprise layers beyond legacy IPS and XDR
 
 - **API email and collaboration security (ICES):** Connects via Day-0 OAuth with zero MX record rewrite. Uses MIT-licensed `sublime-rules` MQL detections or a pluggable commercial ICES adapter. Note that the self-hosted `sublime-platform` Docker repository is retired.
-- **DSPM and SSPM:** Continuously audits SaaS OAuth application grants, dormant API tokens, and SaaS-to-SaaS data links.
-- **Software supply chain:** Enforces `SLSA` provenance, `Sigstore` artifact signatures, and `SBOM` plus `VEX` gates in CI/CD pipelines.
-- **Hypervisor visibility:** Collects remote syslog and VIB integrity state from VMware ESXi hosts, which cannot run conventional Linux or Windows EDR agents.
+- **DSPM, SSPM, SaaS OAuth, and MSP/backup blast radius:** Continuously audits SaaS OAuth grants, blocks Entra/Okta device-code flow by default, enforces `WebAuthn L3 (BE=0)` admin app consent, profiles SOQL/Graph row-volume anomalies, and isolates MSP/RMM/backup vendor apps (for example Oct 2026 `Storm-0940` + `ARTEX` vs. `ConnectWise Cloud Backup`) under separate baselines and GDAP ([ADR 0006](../adr/0006-cicd-supply-chain-and-ai-spm.md)).
+- **CI/CD runtime security and NHI governance:** Pairs `SLSA` provenance, `Sigstore` signatures, `Syft` SBOMs, and `Grype`/`VEX` gates with ephemeral eBPF-monitored CI runners (`Tetragon` / `step-security/harden-runner`), SHA-pinned Actions, `.pth`/`postinstall` blocking, package release cooldowns, `OpenBao`, `Kingfisher`/`Gitleaks` CLI secret scanning, and `OWASP NHI Top 10` controls ([ADR 0006](../adr/0006-cicd-supply-chain-and-ai-spm.md)).
+- **Unagentable edge appliances, multi-hypervisor fleets, and cold-chain OT (`G-10`):**
+  - *Perimeter routers, VPNs, and firewalls:* Following **Salt Typhoon** (**`AA25-239A`**), stream immutable **off-box syslog**, AAA (`TACACS+`/`RADIUS`) command audits, NetFlow/IPFIX, and scheduled configuration-drift hashes to Plane 4; lock management planes off the public internet.
+  - *Multi-hypervisor visibility:* Extend remote syslog and host integrity checks beyond VMware ESXi (VIB state) to **Proxmox VE**, **Microsoft Hyper-V**, **Linux KVM**, and **Nutanix AHV** clusters.
+  - *Out-of-band BMC / Redfish management:* Isolate iDRAC, iLO, IPMI, and Redfish controllers onto a dedicated, firewalled OOB management VLAN (accessible only via `OpenZiti`/bastion with `WebAuthn L3`) and monitor firmware inventory.
+  - *Cold-chain and industrial OT:* Consistent with the **November 2026 joint CISA/FBI/HHS/USDA/DOT cold-chain OT advisory**, extend passive Purdue `L0–L2` TAP/SPAN monitoring (`ICSNPP`) to refrigeration, HVAC/BMS, food/pharma cold storage, and transport controllers—hard-locked to `OBSERVE`/`SIMULATE`.
+  - *Kubernetes admission:* Enforce `kyverno/kyverno`, `anchore/syft`, and `anchore/grype` (all `Apache-2.0`) before workload scheduling ([ADR 0006](../adr/0006-cicd-supply-chain-and-ai-spm.md)).
 - **Confidential computing and TEEs:** Intel `TDX`, AMD `SEV-SNP`, and NVIDIA `H100`/`B200` GPU Confidential Computing protect SOC telemetry and model weights, but they hide in-enclave malware from host EDR. Require composite CPU and GPU attestation JWTs, an attested in-enclave OCSF telemetry sidecar, and external encrypted metadata NDR.
+- **Control-plane self-security, data sovereignty, and legacy identity:** See [ADR 0005](../adr/0005-control-plane-resilience-and-self-security.md) (`MinIO` replacement, per-tenant `ClickHouse`, BYOK/HYOK KMS, `go-tuf` updates, BYOVD `LOLDrivers`, `Vector` disk WAL + VRL PII tokenization, `NTS/NTP <= 100 ms`, `Temporal` SOAR, 4-verb adapter contract) and [ADR 0006](../adr/0006-cicd-supply-chain-and-ai-spm.md) (`AD` Tier-0, Microsoft 3-phase `NTLM` removal Event IDs `4020–4033`, customer AI-SPM).
+
+### Core vs. adapter vs. explicit non-goal boundaries
+
+To keep AegisMesh v2 focused and plug-and-play (avoiding monolithic tool sprawl), adjacent capabilities are split explicitly across three tiers (`G-08`, `G-11`, `G-16`):
+
+| Tier | Capabilities & canonical tools | Integration boundary |
+| :--- | :--- | :--- |
+| **Permissive Core** *(built in)* | `Vector` (WAL + VRL tokenizer), `OCSF v1.9.0`, `DuckDB` / `ClickHouse`, `Iceberg` + AWS S3 / `RustFS >= 1.0.7` / `VersityGW`, `Agentgateway`, `aegis-mcpd`, `Temporal` SOAR, `SPIRE`, `OpenZiti`, `go-tuf`, `OpenBao`, `Tetragon` / `WESP` / `ESF`, out-of-proc `Suricata 8` + `Zeek` + base `JA4`, `NTS/NTP` | Ships under `Apache-2.0` / `BSD` / `MIT` / `MPL-2.0` (strictly out-of-process `GPLv2` Suricata). |
+| **Optional Plug-and-Play Adapters** *(thin `/v1/` contract: `register`, `health`, `schema`, `revoke`)* | **Application/API edge (`G-08`):** `corazawaf/coraza` (`Apache-2.0`) OWASP CRS WAF. **Scoped `EASM` (`G-08`):** `projectdiscovery/nuclei` (`MIT`) run strictly inside per-run `Firecracker` microVMs with approved ROE. **Storage / IR:** out-of-proc `Ceph RGW` (`LGPL`), `DFIR-IRIS` (`LGPL-3.0`), Jira, ServiceNow. **Identity / K8s / CLM:** `BloodHound` CE, `Kyverno`, `Syft`, `Grype`, `cert-manager`. **AI-SPM:** `ModelScan`, `Garak`, `microsoft/PyRIT`, `Promptfoo`. **Validation:** `CALDERA`, `Atomic Red Team`, custom `Strix`, external `NodeZero`/`XBOW`/`Pentera`. | Enabled per tenant profile; zero modification to core data mesh. |
+| **Explicit Non-Goals (`G-11`)** *(consumed via API/passive check only — do not rebuild)* | **Mobile / BYOD EDR:** Consume device compliance & posture signals via **Intune, Jamf, or Kandji MDM APIs**; do not build a native iOS/Android kernel agent. **Native / USB endpoint DLP:** Do not build heavy OS file-system/USB DLP drivers (pair browser DOM masking + `aegis-mcpd` output DLP with existing OS/MDM controls). **Inline SMTP relay rewrite:** Keep Day-0 ICES OAuth API inspection plus **passive DNS email-auth posture checks** (`DMARC`, `SPF`, `DKIM`, `MTA-STS`). | Prevents scope creep and preserves `< 15 min` zero-outage deployment. |
 
 ## Core differentiator specifications
 
@@ -225,9 +247,9 @@ Replace unrealistic 15W PoE optical puck assumptions with physics-grounded hardw
 
 | Phase | Horizon | Hard scope cut | Exit gate and success KPI |
 | :--- | :--- | :--- | :--- |
-| **Phase 1: Zero-friction core MVP** | Months 0 to 4 (Buyer: Days 0 to 30) | Day-0 OAuth connectors (IdP, AWS, Azure, GCP, M365 and Google Workspace ICES). Protective DNS and Chromium extension (DLP, GenAI guard, CDP lockdown). `Vector` to OCSF v1.9.0 to `ClickHouse` or `DuckDB` Parquet and S3 `Iceberg`. Passive SPAN-only `Suricata 8`, `Zeek`, base BSD `JA4`, `ICSNPP`, and passive CBOM. Tier-A alerts and Tier-B `CaMeL` read-only triage. | First asset and risk map in `< 15 min`. Zero production reboots or Layer 2 flaps. `100%` pass on prompt-injection red-team suite (zero unauthorized writes). Shadow-mode false-positive rate `< 1%`. |
-| **Phase 2: Safe enforcement and agentic gateway** | Months 5 to 9 (Buyer: Days 31 to 120) | Crash-safe host sensors (`WESP` on Win 11+ with Win Server fallback, macOS ESF, Linux Tetragon eBPF). 24-hour OCSF replay simulator and canary ring (`< 2s` rollback). MCP gateway (`Agentgateway` HTTP + `aegis-mcpd` cross-OS `stdio`, including WSL2 shim). `SSF`/`CAEP` + REST revocation adapter, `DBSC`, WebAuthn L3 helpdesk reset. `OpenCanary` and honeypot MCP decoys. Plane 6 `ValidationRunner` adapter contract in per-run `Firecracker` microVMs (pulling forward scoped `SPIFFE`/`SPIRE` SVIDs and `Sigstore` image verification for validation rootfs), KEV `fix_and_prove` gate, blind-mode OCSF scoring, and behavioral AOF detections ([ADR 0004](../adr/0004-continuous-autonomous-validation.md)). | Tier-A containment in `< 30 s`. Auto-rollback in `< 2 s` on probe or latency trip. Virtual-patch auto-retire accuracy `> 98%`. `100%` of helpdesk MFA resets use WebAuthn L3 (`BE=0`). `100%` of self-hosted validation runs and external-API client adapters isolated in per-run microVMs with Purdue `L0–L2` blocked. |
-| **Phase 3: Hardware edge, dark services, and PQC** | Months 10 to 18 (Buyer: Months 5 to 12+) | Tier-2 OEM inline bypass (Lanner or Silicom + L2 pre-check + FDO with USB and private Rendezvous fallback). Tier-3 DC offload (BlueField-3 + external optical bypass). Fleet-wide `SPIFFE`/`SPIRE` and `OpenZiti` dark services. Broad `Sigstore`, `SLSA`, and `VEX` CI gates plus cross-OS WORM restore drills. Sovereign/air-gapped validation runner pools with dual-party quorum ROE and CAB webhooks. PQC migration dashboard (`FIPS 203`, `204`, `205`). | Hardware bypass failover `< 10 ms`. Zero static Tier-0 API keys. Clean-room restore RTO verified across Windows, Linux, and macOS. Live CBOM covers `>= 95%` of TLS flows. |
+| **Phase 1: Zero-friction core MVP** | Months 0 to 4 (Buyer: Days 0 to 30) | Day-0 OAuth connectors (IdP, AWS, Azure, GCP, M365 and Google Workspace ICES, Intune/Jamf/Kandji MDM posture, passive `DMARC`/`SPF`/`DKIM`/`MTA-STS`). Device-code block + MSP/backup vendor principal cohort. Protective DNS and Chromium extension (DOM guard, CDP lockdown). `Vector` (disk WAL, priority shedding, VRL PII tokenization) + `NTS/NTP` (`<= 100 ms`) to OCSF v1.9.0 to per-tenant `ClickHouse` or `DuckDB` Parquet and S3 Object Lock / `RustFS >= 1.0.7` `Iceberg`. Passive SPAN-only `Suricata 8`, `Zeek`, base BSD `JA4`, `ICSNPP`, edge syslog (`Salt Typhoon`), and passive CBOM. Tier-A alerts, `Temporal` basic routing, and Tier-B `CaMeL` read-only triage. | First asset and risk map in `< 15 min`. Zero production reboots or Layer 2 flaps. `100%` pass on prompt-injection red-team suite (zero unauthorized writes). Clock skew `<= 100 ms`. Zero raw PII sent to cloud `Q-LLM`. Shadow-mode FP rate `< 1%`. |
+| **Phase 2: Safe enforcement and agentic gateway** | Months 5 to 9 (Buyer: Days 31 to 120) | Crash-safe host sensors (`WESP` on Win 11+ with Win Server fallback, `HVCI`+`WDAC`+`LOLDrivers` BYOVD, macOS ESF, Linux Tetragon eBPF), `go-tuf` anti-rollback updates, heartbeat-loss alerts. 24-hour OCSF replay simulator and canary ring (`< 2s` rollback). MCP gateway (`Agentgateway` HTTP + `aegis-mcpd` cross-OS `stdio`, incl. WSL2). `SSF`/`CAEP` + REST revocation + 1-click OAuth app token purge, `DBSC`, WebAuthn L3 helpdesk & OAuth consent. `OpenCanary` & honeypot MCP decoys. CI eBPF runners (`Tetragon`/`Harden-Runner`), `OpenBao`, `Kingfisher`/`Gitleaks` CLI, `cert-manager` CLM (`SC-081v3`). Durable `Temporal` SOAR + Jira/ServiceNow/out-of-proc `DFIR-IRIS`. Plane 6 `ValidationRunner` & scoped `Nuclei` EASM in per-run `Firecracker` microVMs (`SPIFFE`/`Sigstore`), KEV `fix_and_prove`, isolated blind-mode scorer, and AOF detections ([ADR 0004](../adr/0004-continuous-autonomous-validation.md)). | Tier-A containment in `< 30 s`. Auto-rollback in `< 2 s`. Virtual-patch auto-retire accuracy `> 98%`. `100%` of helpdesk resets and OAuth admin consents use WebAuthn L3 (`BE=0`). `100%` of validation runs isolated in per-run microVMs with Purdue `L0–L2` blocked. |
+| **Phase 3: Hardware edge, dark services, and PQC** | Months 10 to 18 (Buyer: Months 5 to 12+) | Tier-2 OEM inline bypass (Lanner or Silicom + L2 pre-check + FDO with USB and private Rendezvous fallback). Tier-3 DC offload (BlueField-3 + external optical bypass). Optional `Coraza` WAF adapter. Fleet-wide `SPIFFE`/`SPIRE` and `OpenZiti` dark services. Full `Kyverno`/`Syft`/`Grype` K8s admission, customer AI-SPM (`ModelScan`, `Garak`, `microsoft/PyRIT`, `Promptfoo`), `BloodHound` CE + `NTLM` removal (`4020–4033`), and cross-OS + AD/Entra `Kopia`/`Restic` WORM restore drills. Sovereign/air-gapped validation runner pools with dual-party quorum ROE and CAB webhooks. PQC migration dashboard (`FIPS 203`, `204`, `205`). | Hardware bypass failover `< 10 ms`. Zero static Tier-0 API keys. Clean-room restore RTO verified across Windows, Linux, macOS, and AD/Entra. Live CBOM covers `>= 95%` of TLS flows. |
 
 ## Pre-Phase 3 hardware lab benchmark protocol
 
@@ -241,11 +263,13 @@ Before procuring Tier-3 inline DC hardware at scale, execute a reproducible `TRe
 
 ## TCO modeling and verification
 
-All 3-year license, labor, AWS Network Firewall, Poisson LLM prompt-cache, and air-gapped GPU calculations live in [tco_calculator.py](../../tools/tco_calculator.py). Regenerate markdown tables with:
+All 3-year license, labor, AWS Network Firewall, Poisson LLM prompt-cache (including optional `--camel-calls-per-alert` dual-LLM multiplier), air-gapped GPU, and optional `--validation` (`Firecracker` + campaign LLM token + optional commercial PTaaS quote) calculations live in [tco_calculator.py](../../tools/tco_calculator.py). Regenerate markdown tables with:
 
 ```powershell
 python tools/tco_calculator.py --endpoints 1000 --format markdown
 python tools/tco_calculator.py --scale-matrix --format markdown
+python tools/tco_calculator.py --llm --camel-calls-per-alert 2 --format markdown
+python tools/tco_calculator.py --validation --val-ptaas-annual-usd 45000 --format markdown
 ```
 
 See [panel-playbook.md](../panel-playbook.md) for the economic break-even analysis and competitive pricing table.
